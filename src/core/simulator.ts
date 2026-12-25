@@ -10,6 +10,8 @@ export interface RunOptions {
   outputRate?: number; // Hz
   name?: string;
   color?: string;
+  maxTime?: number; // s 仿真时长上限（参数扫描时提前截断用）
+  onProgress?: (f: number) => void;
 }
 
 let runCounter = 0;
@@ -26,7 +28,8 @@ export function runSimulation(vpIn: VehicleParams, proc: Procedure, params: Reco
   const dt = SIM_DT;
   const outRate = opts.outputRate ?? 100;
   const every = Math.max(1, Math.round(1 / (outRate * dt)));
-  const nSteps = Math.ceil(setup.duration / dt);
+  const duration = Math.min(setup.duration, opts.maxTime ?? Infinity);
+  const nSteps = Math.ceil(duration / dt);
   const cap = Math.floor(nSteps / every) + 2;
   const chans = CHANNELS;
   const buf: Float32Array[] = chans.map(() => new Float32Array(cap));
@@ -48,6 +51,7 @@ export function runSimulation(vpIn: VehicleParams, proc: Procedure, params: Reco
     const inp = setup.driver(veh, t, dt, ctx);
     veh.step(dt, inp);
     if (i % every === 0) record();
+    if (opts.onProgress && i % 4000 === 0) opts.onProgress(i / nSteps);
     if (!Number.isFinite(veh.u) || !Number.isFinite(veh.X)) {
       warnings.push(`仿真在 t=${t.toFixed(2)} s 发散，已终止。`);
       break;
@@ -57,7 +61,7 @@ export function runSimulation(vpIn: VehicleParams, proc: Procedure, params: Reco
       break;
     }
   }
-  if (Math.abs(veh.phi) > 0.6) warnings.push('车身侧倾超过 35°，车辆可能已侧翻（模型基于小角度假设，结果仅供参考）。');
+  if (veh.rolledOver) warnings.push('车辆已侧翻（车身侧倾超过 57°）。');
 
   const ch: Record<string, Float32Array> = {};
   chans.forEach((c, i) => (ch[c.key] = buf[i].subarray(0, n)));
@@ -77,7 +81,7 @@ export function runSimulation(vpIn: VehicleParams, proc: Procedure, params: Reco
     plots: setup.plots,
     scene: {
       road: setup.road,
-      path: setup.path ? decimatePath(setup.path.xs, setup.path.ys, setup.path.closed) : undefined,
+      path: setup.path ? decimatePath(setup.path) : undefined,
       ribbonWidth: setup.ribbonWidth,
       cones: setup.cones,
     },
@@ -87,6 +91,7 @@ export function runSimulation(vpIn: VehicleParams, proc: Procedure, params: Reco
   };
   try {
     res.kpis = setup.kpis(res);
+    if (setup.extras) res.extras = setup.extras(res);
   } catch (e) {
     warnings.push('指标计算失败：' + (e as Error).message);
   }
@@ -94,12 +99,14 @@ export function runSimulation(vpIn: VehicleParams, proc: Procedure, params: Reco
   return res;
 }
 
-function decimatePath(xs: Float64Array, ys: Float64Array, closed: boolean) {
-  const x: number[] = [], y: number[] = [];
-  const step = Math.max(1, Math.floor(xs.length / 4000));
-  for (let i = 0; i < xs.length; i += step) { x.push(xs[i]); y.push(ys[i]); }
-  if ((xs.length - 1) % step !== 0) { x.push(xs[xs.length - 1]); y.push(ys[ys.length - 1]); }
-  return { x, y, closed };
+function decimatePath(p: NonNullable<ReturnType<Procedure['setup']>['path']>) {
+  const x: number[] = [], y: number[] = [], z: number[] = [], bank: number[] = [];
+  const n = p.xs.length;
+  const step = Math.max(1, Math.floor(n / 4000));
+  const push = (i: number) => { x.push(p.xs[i]); y.push(p.ys[i]); z.push(p.zs ? p.zs[i] : 0); bank.push(p.banks ? p.banks[i] : 0); };
+  for (let i = 0; i < n; i += step) push(i);
+  if ((n - 1) % step !== 0) push(n - 1);
+  return { x, y, z, bank, closed: p.closed };
 }
 
 /** 导出 CSV */

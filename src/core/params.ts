@@ -1,8 +1,10 @@
 // 车辆参数定义与预置车型库
-import { deepClone } from './math';
+import { AIR_DENSITY, deepClone } from './math';
+import { TireModel } from './tire';
 
 export type DriveType = 'FWD' | 'RWD' | 'AWD';
-export type BodyStyle = 'sedan' | 'hatch' | 'suv' | 'coupe';
+export type BodyStyle = 'sedan' | 'hatch' | 'suv' | 'coupe' | 'ev';
+export type Transmission = 'AT' | 'DCT' | 'EV';
 
 /** 单个车桥的悬架参数（左右对称，量值均为轮心等效） */
 export interface AxleSuspension {
@@ -13,13 +15,19 @@ export interface AxleSuspension {
   damperKnee: number; // m/s 阻尼拐点速度
   damperHighRatio: number; // 拐点后阻尼系数比例
   arbRate: number; // N/m 横向稳定杆（轮心等效，按左右行程差）
-  rollCenterHeight: number; // m 侧倾中心高度
-  antiPitch: number; // 0..1 前：抗点头 / 后：抗下蹲(抗抬升)
+  rollCenterHeight: number; // m 静态侧倾中心高度
+  rollCenterRate: number; // m/m 悬架每压缩 1 m，侧倾中心相对接地点下降量
+  antiPitch: number; // 0..1 制动时 前：抗点头率 / 后：抗抬升率
+  antiDrive: number; // 0..1 驱动时 前：抗抬升率 / 后：抗下蹲率
   camberStatic: number; // deg 静态外倾角（负外倾为负）
   camberGain: number; // deg/m 外倾角随压缩量变化
   toeStatic: number; // deg 静态前束（前束为正）
   bumpSteer: number; // deg/m 轮跳转向（压缩时前束增加为正）
   complianceSteer: number; // deg/kN 侧向力柔度转向（正值为不足转向趋势）
+  complianceToeMz: number; // deg/(100 N·m) 回正力矩柔度转向
+  complianceToeFx: number; // deg/kN 制动力柔度前束（制动时前束增加为正）
+  complianceCamber: number; // deg/kN 侧向力柔度外倾
+  friction: number; // N 悬架库仑摩擦（轮心等效）
   bumpTravel: number; // m 压缩行程（到缓冲块）
   reboundTravel: number; // m 复原行程（到限位）
   bumpStopRate: number; // N/m 缓冲块刚度
@@ -38,6 +46,7 @@ export interface TireParams {
   loadSensitivity: number; // 附着系数载荷敏感度 dμ/μ per dFz/Fz0
   kxCoeff: number; // 纵滑刚度 / Fz
   kyCoeff: number; // 侧偏刚度 / Fz0 （在 Fz0 时，1/rad）
+  kyPeakLoad: number; // 侧偏刚度达到最大值时的载荷 / Fz0（MF 系数 PKY2）
   cx: number; // 纵向形状因子 C
   ex: number; // 纵向曲率因子 E
   cy: number; // 侧向形状因子 C
@@ -48,11 +57,14 @@ export interface TireParams {
   camberCoeff: number; // 外倾刚度 / Fz (1/rad)
   combinedX: number; // 联合工况：侧偏对纵向力的削弱 Bxα
   combinedY: number; // 联合工况：纵滑对侧向力的削弱 Byκ
-  pneumaticTrail: number; // m 轮胎拖距
+  pneumaticTrail: number; // m 轮胎拖距（名义载荷、小侧偏角）
+  tir?: Record<string, number>; // 导入的 .tir 系数，存在时替代上面的魔术公式设计参数
+  tirName?: string;
 }
 
 export interface Powertrain {
   driveType: DriveType;
+  transmission: Transmission; // AT 液力变矩器 / DCT 双离合 / EV 电机直驱
   frontTorqueSplit: number; // AWD 前轴扭矩分配比例
   engineRpm: number[]; // 外特性转速点
   engineTorque: number[]; // 外特性扭矩 N·m
@@ -73,7 +85,10 @@ export interface Powertrain {
   upshiftRpmFull: number;
   downshiftRpmLight: number;
   downshiftRpmFull: number;
-  lsdCoupling: number; // N·m/(rad/s) 限滑差速器（粘性）
+  lsdCoupling: number; // N·m/(rad/s) 限滑差速器粘性耦合
+  lsdPreload: number; // N·m 摩擦片式限滑预紧力矩
+  lsdBias: number; // 0..1 锁止力矩 / 输入力矩
+  regenTorque: number; // N·m 电机松油门最大回馈力矩（EV，电机轴端）
   wheelInertia: number; // kg·m² 每个车轮（含制动盘）
 }
 
@@ -82,12 +97,22 @@ export interface Brakes {
   frontGain: number; // N·m/MPa 每个前轮
   rearGain: number; // N·m/MPa 每个后轮
   timeConstant: number; // s 制动系统建压时间常数
+  discHeatFront: number; // J/K 前制动盘热容（质量 × 比热）
+  discHeatRear: number; // J/K 后制动盘热容
+  discCooling: number; // W/K 30 m/s 时单盘散热系数
+  fadeTemp: number; // °C 开始热衰退的盘温
 }
 
 export interface Steering {
   ratio: number; // 转向系传动比
   maxWheelAngle: number; // deg 方向盘最大转角
   ackermann: number; // 0..1 阿克曼率
+  compliance: number; // deg/(100 N·m) 转向系柔度：主销力矩引起的前轮转角
+  mechanicalTrail: number; // m 主销后倾拖距
+  scrubRadius: number; // m 主销偏移距（接地点在主销外侧为正）
+  kingpinInclination: number; // deg 主销内倾角
+  friction: number; // N·m 转向系干摩擦（折算到方向盘）
+  assist: number; // 助力倍数（驻车时 助力/手力）
 }
 
 export interface Aero {
@@ -96,6 +121,8 @@ export interface Aero {
   clFront: number; // 前轴升力系数（负为下压力）
   clRear: number;
   height: number; // m 风阻作用点高度
+  cyBeta: number; // 1/rad 侧向力系数斜率
+  cnBeta: number; // 1/rad 横摆力矩系数斜率（以轴距为参考长度，正值为顺风偏转的不稳定力矩）
 }
 
 export interface Controls {
@@ -156,6 +183,7 @@ function tire(over: Partial<TireParams>): TireParams {
     loadSensitivity: -0.12,
     kxCoeff: 18,
     kyCoeff: 17,
+    kyPeakLoad: 2,
     cx: 1.6,
     ex: 0.2,
     cy: 1.4,
@@ -164,8 +192,8 @@ function tire(over: Partial<TireParams>): TireParams {
     relaxY: 0.42,
     rollingResistance: 0.012,
     camberCoeff: 0.9,
-    combinedX: 9,
-    combinedY: 7,
+    combinedX: 12,
+    combinedY: 10,
     pneumaticTrail: 0.035,
     ...over,
   };
@@ -181,12 +209,18 @@ function susp(over: Partial<AxleSuspension>): AxleSuspension {
     damperHighRatio: 0.45,
     arbRate: 15000,
     rollCenterHeight: 0.08,
+    rollCenterRate: 1.2,
     antiPitch: 0.2,
+    antiDrive: 0.2,
     camberStatic: -0.8,
     camberGain: -30,
     toeStatic: 0.1,
     bumpSteer: 0,
     complianceSteer: 0.1,
+    complianceToeMz: 0.05,
+    complianceToeFx: 0,
+    complianceCamber: 0.1,
+    friction: 40,
     bumpTravel: 0.075,
     reboundTravel: 0.09,
     bumpStopRate: 250000,
@@ -212,7 +246,7 @@ const COMPACT_FWD: VehicleParams = {
   tireFront: tire({}),
   tireRear: tire({}),
   powertrain: {
-    driveType: 'FWD', frontTorqueSplit: 1,
+    driveType: 'FWD', transmission: 'AT', frontTorqueSplit: 1,
     engineRpm: [700, 1000, 1500, 1750, 2000, 2500, 3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500],
     engineTorque: [110, 150, 215, 250, 250, 250, 250, 250, 250, 245, 232, 215, 190, 150],
     idleRpm: 750, redlineRpm: 6300, engineInertia: 0.16,
@@ -220,11 +254,11 @@ const COMPACT_FWD: VehicleParams = {
     converterK: 140, converterTorqueRatio: 2.0, lockupGear: 2, lockupRpm: 1200,
     gearRatios: [4.459, 2.508, 1.556, 1.142, 0.851, 0.672], finalDrive: 3.32, efficiency: 0.92,
     shiftTime: 0.35, upshiftRpmLight: 2000, upshiftRpmFull: 6000, downshiftRpmLight: 1050, downshiftRpmFull: 2900,
-    lsdCoupling: 0, wheelInertia: 1.1,
+    lsdCoupling: 0, lsdPreload: 0, lsdBias: 0, regenTorque: 0, wheelInertia: 1.1,
   },
-  brakes: { maxPressure: 12, frontGain: 175, rearGain: 45, timeConstant: 0.06 },
-  steering: { ratio: 15.5, maxWheelAngle: 520, ackermann: 0.6 },
-  aero: { cd: 0.3, area: 2.2, clFront: 0.05, clRear: 0.08, height: 0.55 },
+  brakes: { maxPressure: 12, frontGain: 175, rearGain: 60, timeConstant: 0.06, discHeatFront: 3600, discHeatRear: 1900, discCooling: 40, fadeTemp: 420 },
+  steering: { ratio: 15.5, maxWheelAngle: 520, ackermann: 0.6, compliance: 0.16, mechanicalTrail: 0.02, scrubRadius: -0.008, kingpinInclination: 12, friction: 0.8, assist: 7 },
+  aero: { cd: 0.3, area: 2.2, clFront: 0.05, clRear: 0.08, height: 0.55, cyBeta: 2.0, cnBeta: 0.45 },
   controls: { abs: true, esc: true, tcs: true },
 };
 
@@ -242,11 +276,11 @@ const SEDAN_RWD: VehicleParams = {
     length: 4.75, width: 1.83, height: 1.44, frontOverhang: 0.85,
   },
   suspFront: susp({ unsprungMass: 45, springRate: 30000, damperBump: 2200, damperRebound: 4800, arbRate: 22000, rollCenterHeight: 0.09, antiPitch: 0.25, camberStatic: -0.8, camberGain: -35, toeStatic: 0.1, bumpSteer: -3, complianceSteer: 0.14 }),
-  suspRear: susp({ unsprungMass: 48, springRate: 33000, damperBump: 2300, damperRebound: 5000, arbRate: 9000, rollCenterHeight: 0.13, antiPitch: 0.3, camberStatic: -1.3, camberGain: -25, toeStatic: 0.25, bumpSteer: 3, complianceSteer: 0.05 }),
+  suspRear: susp({ unsprungMass: 48, springRate: 33000, damperBump: 2300, damperRebound: 5000, arbRate: 9000, rollCenterHeight: 0.13, antiPitch: 0.3, antiDrive: 0.4, camberStatic: -1.3, camberGain: -25, toeStatic: 0.25, bumpSteer: 3, complianceSteer: 0.05 }),
   tireFront: tire({ label: '225/45 R18', unloadedRadius: 0.325, width: 0.225, verticalStiffness: 260000, nominalLoad: 4500, muX: 1.1, muY: 1.05, kyCoeff: 18 }),
   tireRear: tire({ label: '255/40 R18', unloadedRadius: 0.326, width: 0.255, verticalStiffness: 270000, nominalLoad: 4500, muX: 1.1, muY: 1.05, kyCoeff: 19.5 }),
   powertrain: {
-    driveType: 'RWD', frontTorqueSplit: 0,
+    driveType: 'RWD', transmission: 'AT', frontTorqueSplit: 0,
     engineRpm: [700, 1000, 1450, 2000, 3000, 4000, 4800, 5500, 6000, 6500, 7000],
     engineTorque: [140, 230, 350, 350, 350, 350, 350, 330, 300, 250, 180],
     idleRpm: 700, redlineRpm: 6500, engineInertia: 0.18,
@@ -254,11 +288,11 @@ const SEDAN_RWD: VehicleParams = {
     converterK: 125, converterTorqueRatio: 2.1, lockupGear: 2, lockupRpm: 1150,
     gearRatios: [4.714, 3.143, 2.106, 1.667, 1.285, 1.0, 0.839, 0.667], finalDrive: 3.15, efficiency: 0.91,
     shiftTime: 0.25, upshiftRpmLight: 1800, upshiftRpmFull: 6300, downshiftRpmLight: 1100, downshiftRpmFull: 3200,
-    lsdCoupling: 15, wheelInertia: 1.3,
+    lsdCoupling: 0, lsdPreload: 40, lsdBias: 0.2, regenTorque: 0, wheelInertia: 1.3,
   },
-  brakes: { maxPressure: 12, frontGain: 210, rearGain: 110, timeConstant: 0.05 },
-  steering: { ratio: 14.5, maxWheelAngle: 500, ackermann: 0.5 },
-  aero: { cd: 0.27, area: 2.3, clFront: 0.04, clRear: 0.06, height: 0.53 },
+  brakes: { maxPressure: 12, frontGain: 210, rearGain: 110, timeConstant: 0.05, discHeatFront: 4800, discHeatRear: 3600, discCooling: 52, fadeTemp: 480 },
+  steering: { ratio: 14.5, maxWheelAngle: 500, ackermann: 0.5, compliance: 0.12, mechanicalTrail: 0.026, scrubRadius: 0.005, kingpinInclination: 9, friction: 0.6, assist: 7 },
+  aero: { cd: 0.27, area: 2.3, clFront: 0.04, clRear: 0.06, height: 0.53, cyBeta: 2.0, cnBeta: 0.5 },
   controls: { abs: true, esc: true, tcs: true },
 };
 
@@ -280,7 +314,7 @@ const SUV_AWD: VehicleParams = {
   tireFront: tire({ label: '255/55 R19', unloadedRadius: 0.375, width: 0.255, verticalStiffness: 270000, nominalLoad: 6000, muX: 1.0, muY: 0.95, loadSensitivity: -0.13, kyCoeff: 15, relaxY: 0.5 }),
   tireRear: tire({ label: '255/55 R19', unloadedRadius: 0.375, width: 0.255, verticalStiffness: 270000, nominalLoad: 6000, muX: 1.0, muY: 0.95, loadSensitivity: -0.13, kyCoeff: 15.5, relaxY: 0.5 }),
   powertrain: {
-    driveType: 'AWD', frontTorqueSplit: 0.4,
+    driveType: 'AWD', transmission: 'AT', frontTorqueSplit: 0.4,
     engineRpm: [700, 1000, 1700, 2500, 3500, 4500, 5000, 5500, 6000, 6300],
     engineTorque: [160, 260, 420, 420, 420, 420, 400, 370, 330, 280],
     idleRpm: 700, redlineRpm: 6200, engineInertia: 0.22,
@@ -288,11 +322,11 @@ const SUV_AWD: VehicleParams = {
     converterK: 115, converterTorqueRatio: 2.2, lockupGear: 2, lockupRpm: 1150,
     gearRatios: [4.714, 3.143, 2.106, 1.667, 1.285, 1.0, 0.839, 0.667], finalDrive: 3.4, efficiency: 0.88,
     shiftTime: 0.3, upshiftRpmLight: 1800, upshiftRpmFull: 6000, downshiftRpmLight: 1100, downshiftRpmFull: 3100,
-    lsdCoupling: 10, wheelInertia: 1.8,
+    lsdCoupling: 0, lsdPreload: 30, lsdBias: 0.12, regenTorque: 0, wheelInertia: 1.8,
   },
-  brakes: { maxPressure: 12, frontGain: 260, rearGain: 130, timeConstant: 0.06 },
-  steering: { ratio: 15.8, maxWheelAngle: 520, ackermann: 0.5 },
-  aero: { cd: 0.33, area: 2.75, clFront: 0.06, clRear: 0.1, height: 0.75 },
+  brakes: { maxPressure: 12, frontGain: 270, rearGain: 140, timeConstant: 0.06, discHeatFront: 6000, discHeatRear: 4300, discCooling: 58, fadeTemp: 460 },
+  steering: { ratio: 15.8, maxWheelAngle: 520, ackermann: 0.5, compliance: 0.1, mechanicalTrail: 0.026, scrubRadius: 0.0, kingpinInclination: 10, friction: 0.8, assist: 9 },
+  aero: { cd: 0.33, area: 2.75, clFront: 0.06, clRear: 0.1, height: 0.75, cyBeta: 2.3, cnBeta: 0.45 },
   controls: { abs: true, esc: true, tcs: true },
 };
 
@@ -310,11 +344,11 @@ const SPORTS_RWD: VehicleParams = {
     length: 4.52, width: 1.85, height: 1.3, frontOverhang: 0.95,
   },
   suspFront: susp({ unsprungMass: 40, springRate: 42000, damperBump: 3000, damperRebound: 6500, arbRate: 28000, rollCenterHeight: 0.05, antiPitch: 0.3, camberStatic: -1.5, camberGain: -40, toeStatic: 0.05, bumpSteer: -2, complianceSteer: 0.08, bumpTravel: 0.06, reboundTravel: 0.07 }),
-  suspRear: susp({ unsprungMass: 45, springRate: 48000, damperBump: 3300, damperRebound: 7000, arbRate: 14000, rollCenterHeight: 0.08, antiPitch: 0.4, camberStatic: -2.0, camberGain: -30, toeStatic: 0.2, bumpSteer: 2, complianceSteer: 0.03, bumpTravel: 0.06, reboundTravel: 0.07 }),
+  suspRear: susp({ unsprungMass: 45, springRate: 48000, damperBump: 3300, damperRebound: 7000, arbRate: 14000, rollCenterHeight: 0.08, antiPitch: 0.4, antiDrive: 0.4, camberStatic: -2.0, camberGain: -30, toeStatic: 0.2, bumpSteer: 2, complianceSteer: 0.03, bumpTravel: 0.06, reboundTravel: 0.07 }),
   tireFront: tire({ label: '245/35 R20', unloadedRadius: 0.34, width: 0.245, verticalStiffness: 300000, nominalLoad: 3800, muX: 1.25, muY: 1.2, kyCoeff: 20, cy: 1.5, relaxY: 0.38 }),
   tireRear: tire({ label: '305/30 R20', unloadedRadius: 0.342, width: 0.305, verticalStiffness: 320000, nominalLoad: 4500, muX: 1.25, muY: 1.2, kyCoeff: 21.5, cy: 1.5, relaxY: 0.38 }),
   powertrain: {
-    driveType: 'RWD', frontTorqueSplit: 0,
+    driveType: 'RWD', transmission: 'DCT', frontTorqueSplit: 0,
     engineRpm: [800, 1000, 1500, 2000, 2500, 5500, 6000, 6500, 7000, 7500],
     engineTorque: [200, 300, 450, 530, 530, 530, 500, 460, 400, 300],
     idleRpm: 800, redlineRpm: 7200, engineInertia: 0.15,
@@ -322,15 +356,49 @@ const SPORTS_RWD: VehicleParams = {
     converterK: 110, converterTorqueRatio: 1.6, lockupGear: 1, lockupRpm: 1500,
     gearRatios: [3.91, 2.29, 1.58, 1.18, 0.94, 0.79, 0.67, 0.55], finalDrive: 3.44, efficiency: 0.93,
     shiftTime: 0.12, upshiftRpmLight: 2200, upshiftRpmFull: 7000, downshiftRpmLight: 1200, downshiftRpmFull: 3800,
-    lsdCoupling: 40, wheelInertia: 1.4,
+    lsdCoupling: 0, lsdPreload: 80, lsdBias: 0.35, regenTorque: 0, wheelInertia: 1.4,
   },
-  brakes: { maxPressure: 13, frontGain: 260, rearGain: 150, timeConstant: 0.04 },
-  steering: { ratio: 13, maxWheelAngle: 450, ackermann: 0.4 },
-  aero: { cd: 0.31, area: 2.0, clFront: -0.08, clRear: -0.15, height: 0.45 },
+  brakes: { maxPressure: 13, frontGain: 260, rearGain: 150, timeConstant: 0.04, discHeatFront: 5600, discHeatRear: 4800, discCooling: 70, fadeTemp: 620 },
+  steering: { ratio: 13, maxWheelAngle: 450, ackermann: 0.4, compliance: 0.07, mechanicalTrail: 0.03, scrubRadius: 0.004, kingpinInclination: 8, friction: 0.5, assist: 5 },
+  aero: { cd: 0.31, area: 2.0, clFront: -0.08, clRear: -0.15, height: 0.45, cyBeta: 1.8, cnBeta: 0.35 },
   controls: { abs: true, esc: true, tcs: true },
 };
 
-export const BUILTIN_VEHICLES: VehicleParams[] = [COMPACT_FWD, SEDAN_RWD, SUV_AWD, SPORTS_RWD];
+const EV_AWD: VehicleParams = {
+  id: 'ev-awd',
+  name: '纯电 四驱轿跑',
+  description: '双电机四驱，底置电池使质心很低但整备质量大；单级减速、无换挡，松油门有能量回馈。',
+  color: '#8e9aa6',
+  bodyStyle: 'ev',
+  builtin: true,
+  body: {
+    sprungMass: 1930, ixx: 640, iyy: 2950, izz: 3250,
+    wheelbase: 2.96, cgToFront: 1.52, cgHeight: 0.46,
+    trackFront: 1.62, trackRear: 1.63,
+    length: 4.93, width: 1.93, height: 1.43, frontOverhang: 0.86,
+  },
+  suspFront: susp({ unsprungMass: 50, springRate: 36000, damperBump: 2700, damperRebound: 5700, arbRate: 27000, rollCenterHeight: 0.07, antiPitch: 0.3, antiDrive: 0.1, camberStatic: -0.8, camberGain: -32, toeStatic: 0.08, bumpSteer: -3, complianceSteer: 0.1 }),
+  suspRear: susp({ unsprungMass: 54, springRate: 41000, damperBump: 2900, damperRebound: 6100, arbRate: 13000, rollCenterHeight: 0.11, antiPitch: 0.35, antiDrive: 0.35, camberStatic: -1.4, camberGain: -25, toeStatic: 0.2, bumpSteer: 3, complianceSteer: 0.04, complianceToeFx: 0.02 }),
+  tireFront: tire({ label: '245/45 R19', unloadedRadius: 0.351, width: 0.245, verticalStiffness: 280000, nominalLoad: 5300, muX: 1.12, muY: 1.06, kyCoeff: 17 }),
+  tireRear: tire({ label: '275/40 R19', unloadedRadius: 0.351, width: 0.275, verticalStiffness: 295000, nominalLoad: 5300, muX: 1.12, muY: 1.06, kyCoeff: 18.8 }),
+  powertrain: {
+    driveType: 'AWD', transmission: 'EV', frontTorqueSplit: 0.4,
+    engineRpm: [0, 1000, 5000, 6000, 7000, 8000, 10000, 12000, 14000, 16000, 18000],
+    engineTorque: [660, 660, 660, 600, 520, 455, 360, 295, 245, 205, 170],
+    idleRpm: 0, redlineRpm: 17500, engineInertia: 0.09,
+    frictionTorque0: 3, frictionTorqueK: 0.4,
+    converterK: 120, converterTorqueRatio: 1, lockupGear: 1, lockupRpm: 0,
+    gearRatios: [1], finalDrive: 9.0, efficiency: 0.95,
+    shiftTime: 0, upshiftRpmLight: 99999, upshiftRpmFull: 99999, downshiftRpmLight: 0, downshiftRpmFull: 0,
+    lsdCoupling: 0, lsdPreload: 0, lsdBias: 0, regenTorque: 110, wheelInertia: 1.6,
+  },
+  brakes: { maxPressure: 12, frontGain: 260, rearGain: 150, timeConstant: 0.04, discHeatFront: 5600, discHeatRear: 4400, discCooling: 50, fadeTemp: 480 },
+  steering: { ratio: 13.2, maxWheelAngle: 460, ackermann: 0.5, compliance: 0.09, mechanicalTrail: 0.028, scrubRadius: 0.004, kingpinInclination: 8, friction: 0.6, assist: 8 },
+  aero: { cd: 0.22, area: 2.35, clFront: 0.03, clRear: 0.04, height: 0.52, cyBeta: 1.9, cnBeta: 0.5 },
+  controls: { abs: true, esc: true, tcs: true },
+};
+
+export const BUILTIN_VEHICLES: VehicleParams[] = [COMPACT_FWD, SEDAN_RWD, SUV_AWD, SPORTS_RWD, EV_AWD];
 
 export function cloneVehicle(v: VehicleParams): VehicleParams {
   return deepClone(v);
@@ -354,6 +422,9 @@ export interface DerivedProps {
   corneringStiffRear: number;
   understeerGradient: number; // deg/g（线性两自由度估算）
   kus: number; // rad/(m/s²)
+  usBudget: { label: string; value: number }[]; // 不足转向度构成 deg/g
+  yawInertia: number; // kg·m² 整车横摆惯量
+  trackWidthRatio: number; // 静态稳定系数 SSF = T/2h
   charSpeed: number; // km/h 特征车速（不足转向）/ 临界车速（过度转向时为负）
   peakPowerKw: number;
   peakPowerRpm: number;
@@ -363,13 +434,45 @@ export interface DerivedProps {
   brakeFrontPct: number;
 }
 
-export function corneringStiffness(t: TireParams, fz: number): number {
-  const fz0 = t.nominalLoad;
-  return (t.kyCoeff * fz0 * Math.sin(2 * Math.atan(fz / (2 * fz0)))) / Math.sin(2 * Math.atan(0.5));
+/**
+ * 稳态侧倾（线性、解析）：弹簧/稳定杆 + 轮胎径向刚度 + 侧倾中心几何。
+ * 车轮上的侧倾力偶 C（非簧载质量惯性力、轮胎翻转力矩、车轮陀螺力矩）对独立悬架不是全部直接传给轮胎：
+ * 外倾补偿比 κ = −(dγ/dz)·T/2，κ = 1 等同整体桥（全部由车轴承担），κ = 0 则全部由车身侧倾刚度承担。
+ */
+export function steadyRoll(v: VehicleParams, ay: number) {
+  const g = 9.80665, B = v.body, L = B.wheelbase, ms = B.sprungMass;
+  const aS = B.cgToFront, bS = L - aS;
+  const Iw = v.powertrain.wheelInertia;
+  const ax = (s: AxleSuspension, t: TireParams, track: number, share: number) => {
+    const c = new TireModel(t).c;
+    const fz = (ms * share * g) / 2 + s.unsprungMass * g;
+    const rl = t.unloadedRadius - fz / t.verticalStiffness;
+    const fy = (ms * share + 2 * s.unsprungMass) * ay;
+    const C = 2 * s.unsprungMass * ay * rl + (c.UNLOADED_RADIUS * c.QSX3 * fz * fy) / c.FNOMIN + (2 * Iw * ay) / t.unloadedRadius;
+    const kc = (-s.camberGain * Math.PI / 180) * (track / 2);
+    return {
+      ks: ((s.springRate + 2 * s.arbRate) * track * track) / 2,
+      kt: (t.verticalStiffness * track * track) / 2,
+      geo: ms * share * ay * s.rollCenterHeight + kc * C,
+      body: (1 - kc) * C,
+      track,
+    };
+  };
+  const f = ax(v.suspFront, v.tireFront, B.trackFront, bS / L);
+  const r = ax(v.suspRear, v.tireRear, B.trackRear, aS / L);
+  const hrc = (v.suspFront.rollCenterHeight * bS + v.suspRear.rollCenterHeight * aS) / L;
+  const arm = B.cgHeight - hrc;
+  // 车轴侧倾 φu = (Ks·φ + geo)/(Kt + Ks)，代入车身力矩平衡求 φ
+  let k = 0, c = 0;
+  for (const q of [f, r]) { k += (q.ks * q.kt) / (q.ks + q.kt); c += (q.ks * q.geo) / (q.ks + q.kt) + q.body; }
+  const phi = (ms * ay * arm + c) / (k - ms * g * arm);
+  const dFz = (q: typeof f) => (q.kt * ((q.ks * phi + q.geo) / (q.kt + q.ks))) / q.track;
+  return { phi, dFzFront: dFz(f), dFzRear: dFz(r), ksF: f.ks, ksR: r.ks };
 }
 
 export function computeDerived(v: VehicleParams): DerivedProps {
   const g = 9.80665;
+  const deg = Math.PI / 180;
   const B = v.body;
   const L = B.wheelbase;
   const muF = v.suspFront.unsprungMass;
@@ -394,28 +497,43 @@ export function computeDerived(v: VehicleParams): DerivedProps {
 
   const tf = B.trackFront;
   const tr = B.trackRear;
-  // 侧倾刚度：弹簧 + 稳定杆（稳定杆按左右行程差定义 → 等效 2*k_arb）
-  const rollStiffnessFront = ((v.suspFront.springRate + 2 * v.suspFront.arbRate) * tf * tf) / 2;
-  const rollStiffnessRear = ((v.suspRear.springRate + 2 * v.suspRear.arbRate) * tr * tr) / 2;
+  const roll = steadyRoll(v, 1);
+  const rollStiffnessFront = roll.ksF, rollStiffnessRear = roll.ksR;
   const kPhi = rollStiffnessFront + rollStiffnessRear;
-  const hrc = (v.suspFront.rollCenterHeight * bS + v.suspRear.rollCenterHeight * aS) / L;
-  const hArm = B.cgHeight - hrc;
-  const rollGradient = ((B.sprungMass * g * hArm) / (kPhi - B.sprungMass * g * hArm)) * (180 / Math.PI);
+  const rollPerAy = roll.phi; // rad per m/s²
+  const rollGradient = (rollPerAy * g) / deg;
 
+  // 线性两自由度不足转向度：轮胎 + 回正力矩 + 转向系柔度 + 悬架柔度 + 侧倾转向 + 侧倾外倾
   const fzF = (m * g * b) / L / 2;
   const fzR = (m * g * a) / L / 2;
-  const corneringStiffFront = 2 * corneringStiffness(v.tireFront, fzF);
-  const corneringStiffRear = 2 * corneringStiffness(v.tireRear, fzR);
-  const kusTire = (m / L) * (b / corneringStiffFront - a / corneringStiffRear);
-  // 柔度转向：每 m/s² 侧向加速度对应的前/后轮转角变化
-  const deg = Math.PI / 180;
-  const kusComply = (v.suspFront.complianceSteer * ((m * b) / L / 2) + v.suspRear.complianceSteer * ((m * a) / L / 2)) * 1e-3 * deg;
-  // 侧倾转向：轮跳转向 × 轮距/2 × 侧倾梯度
-  const rollPerAy = rollGradient / 9.80665 * deg; // rad per m/s²
+  const tmF = new TireModel(v.tireFront), tmR = new TireModel(v.tireRear);
+  const corneringStiffFront = 2 * tmF.corneringStiffness(fzF);
+  const corneringStiffRear = 2 * tmR.corneringStiffness(fzR);
+  const trail = (tm: TireModel, fz: number) => (fz * tm.c.UNLOADED_RADIUS * Math.abs(tm.c.QDZ1)) / tm.c.FNOMIN
+    * Math.cos(tm.c.QCZ1 * Math.atan(0));
+  const tpF = trail(tmF, fzF), tpR = trail(tmR, fzR);
+  const Lp = L + tpR - tpF;
+  const fyF = (m * (b + tpR)) / Lp, fyR = (m * (a - tpF)) / Lp; // 每 m/s² 侧向加速度的轴侧向力
+  const kusTire = fyF / corneringStiffFront - fyR / corneringStiffRear;
+  const kusSteer = fyF * (tpF + v.steering.mechanicalTrail) * (v.steering.compliance / 100) * deg;
+  const kusComply = (v.suspFront.complianceSteer * fyF / 2 + v.suspRear.complianceSteer * fyR / 2) * 1e-3 * deg
+    + (v.suspFront.complianceToeMz * fyF * tpF / 2 - v.suspRear.complianceToeMz * fyR * tpR / 2) / 100 * deg;
   const kusRoll = (-v.suspFront.bumpSteer * (tf / 2) + v.suspRear.bumpSteer * (tr / 2)) * deg * rollPerAy;
-  const kus = kusTire + kusComply + kusRoll;
-  const understeerGradient = kus * g * (180 / Math.PI);
+  // 每轴外倾：侧倾带来的对地外倾变化 + 侧向力柔度外倾，折算成等效侧偏角
+  const camber = (s: AxleSuspension, tm: TireModel, fz: number, track: number, fy: number, c: number) =>
+    ((2 * tm.camberStiffness(fz)) / c) * (rollPerAy * (1 + (s.camberGain * deg * track) / 2) + s.complianceCamber * (fy / 2) * 1e-3 * deg);
+  const kusCamber = camber(v.suspFront, tmF, fzF, tf, fyF, corneringStiffFront) - camber(v.suspRear, tmR, fzR, tr, fyR, corneringStiffRear);
+  // 静态前束 / 外倾与载荷转移的耦合：外侧轮载荷增大，其前束力与外倾力占优
+  const align = (s: AxleSuspension, tm: TireModel, fz: number, dFz: number, c: number) => {
+    const dC = (tm.corneringStiffness(fz * 1.01) - tm.corneringStiffness(fz * 0.99)) / (0.02 * fz);
+    return ((2 * dC * dFz) / c) * s.toeStatic * deg - ((2 * tm.camberStiffness(fz)) / c) * (dFz / fz) * s.camberStatic * deg;
+  };
+  const kusAlign = align(v.suspRear, tmR, fzR, roll.dFzRear, corneringStiffRear) - align(v.suspFront, tmF, fzF, roll.dFzFront, corneringStiffFront);
+  const kus = kusTire + kusSteer + kusComply + kusRoll + kusCamber + kusAlign;
+  const understeerGradient = (kus * g) / deg;
   const charSpeed = kus > 0 ? Math.sqrt(L / kus) * 3.6 : kus < 0 ? -Math.sqrt(-L / kus) * 3.6 : Infinity;
+  const usBudget = Object.entries({ 轮胎与配重: kusTire, 转向系柔度: kusSteer, 悬架柔度: kusComply, 侧倾转向: kusRoll, 侧倾外倾: kusCamber, 静态定位: kusAlign })
+    .map(([label, k]) => ({ label, value: (k * g) / deg }));
 
   const P = v.powertrain;
   let peakPowerKw = 0, peakPowerRpm = 0, peakTorque = 0;
@@ -434,7 +552,7 @@ export function computeDerived(v: VehicleParams): DerivedProps {
     if (pw > peakPowerKw) { peakPowerKw = pw; peakPowerRpm = rpm; }
   }
   // 最高车速：功率平衡（简化）
-  const rho = 1.206;
+  const rho = AIR_DENSITY;
   const fr = (v.tireFront.rollingResistance + v.tireRear.rollingResistance) / 2;
   let topSpeed = 0;
   const rw = rR;
@@ -467,7 +585,10 @@ export function computeDerived(v: VehicleParams): DerivedProps {
     rollStiffnessFrontPct: (rollStiffnessFront / kPhi) * 100,
     rollGradient,
     corneringStiffFront, corneringStiffRear,
-    understeerGradient, kus, charSpeed,
+    understeerGradient, kus, charSpeed, usBudget,
+    yawInertia: B.izz + B.sprungMass * cgX * cgX + 2 * muF * (a * a + tf * tf / 4) + 2 * muR * (b * b + tr * tr / 4)
+      + v.powertrain.wheelInertia * 2,
+    trackWidthRatio: (tf + tr) / 4 / hTotal,
     peakPowerKw, peakPowerRpm, peakTorque,
     topSpeedKph: topSpeed,
     powerToWeight: peakPowerKw / (m / 1000),

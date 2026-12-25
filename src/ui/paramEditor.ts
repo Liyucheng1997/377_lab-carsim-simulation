@@ -1,7 +1,9 @@
 // 车辆参数编辑界面（类似 CarSim 的数据集界面）
 import type { VehicleParams, TireParams, AxleSuspension } from '../core/params';
-import { computeDerived } from '../core/params';
-import { TireModel } from '../core/tire';
+import { BUILTIN_VEHICLES, computeDerived } from '../core/params';
+import { TireModel, newTireOutput, parseTir } from '../core/tire';
+import { Animator } from './animator';
+import { restFrame } from './carModel';
 import { PowertrainModel } from '../core/powertrain';
 import { h, clear, fmt, download, toast, secHead } from './dom';
 import { icon } from './icons';
@@ -40,6 +42,7 @@ const suspFields = (): { title: string; fields: Field[] }[] => [
       { key: 'bumpTravel', label: '压缩行程（至缓冲块）', unit: 'm', step: 0.005 },
       { key: 'reboundTravel', label: '复原行程（至限位）', unit: 'm', step: 0.005 },
       { key: 'bumpStopRate', label: '缓冲块刚度', unit: 'N/m', step: 10000 },
+      { key: 'friction', label: '悬架库仑摩擦（轮心）', unit: 'N', step: 5 },
     ],
   },
   {
@@ -54,13 +57,18 @@ const suspFields = (): { title: string; fields: Field[] }[] => [
   {
     title: '运动学与弹性运动学 (K&C)',
     fields: [
-      { key: 'rollCenterHeight', label: '侧倾中心高度', unit: 'm', step: 0.01 },
-      { key: 'antiPitch', label: '抗点头 / 抗下蹲率', unit: '0–1', step: 0.05 },
+      { key: 'rollCenterHeight', label: '静态侧倾中心高度', unit: 'm', step: 0.01 },
+      { key: 'rollCenterRate', label: '侧倾中心随压缩下降率', unit: 'm/m', step: 0.1, help: '悬架每压缩 1 m，侧倾中心相对接地点下降的高度' },
+      { key: 'antiPitch', label: '制动抗俯仰率', unit: '0–1', step: 0.05, help: '前悬架为抗点头率，后悬架为抗抬升率；按制动力分配换算成制动支撑角' },
+      { key: 'antiDrive', label: '驱动抗俯仰率', unit: '0–1', step: 0.05, help: '前悬架为抗抬升率，后悬架为抗下蹲率' },
       { key: 'camberStatic', label: '静态外倾角', unit: 'deg', step: 0.1 },
       { key: 'camberGain', label: '外倾角随压缩变化', unit: 'deg/m', step: 1 },
       { key: 'toeStatic', label: '静态前束（前束为正）', unit: 'deg', step: 0.05 },
       { key: 'bumpSteer', label: '轮跳转向（前束增加为正）', unit: 'deg/m', step: 0.5 },
       { key: 'complianceSteer', label: '侧向力柔度转向', unit: 'deg/kN', step: 0.01, help: '正值表示不足转向趋势' },
+      { key: 'complianceToeMz', label: '回正力矩柔度转向', unit: 'deg/100Nm', step: 0.01 },
+      { key: 'complianceToeFx', label: '制动力柔度前束', unit: 'deg/kN', step: 0.01, help: '制动时前束增加为正，有利于制动稳定' },
+      { key: 'complianceCamber', label: '侧向力柔度外倾', unit: 'deg/kN', step: 0.01 },
     ],
   },
 ];
@@ -85,6 +93,7 @@ const tireFields = (): { title: string; fields: Field[] }[] => [
       { key: 'loadSensitivity', label: '附着系数载荷敏感度', unit: '-', step: 0.01 },
       { key: 'kxCoeff', label: '纵滑刚度系数 Kx/Fz', unit: '-', step: 0.5 },
       { key: 'kyCoeff', label: '侧偏刚度系数 Kα/Fz0', unit: '1/rad', step: 0.5 },
+      { key: 'kyPeakLoad', label: '侧偏刚度峰值载荷 / Fz0', unit: '-', step: 0.1, help: '侧偏刚度随载荷增大到该倍数的名义载荷时达到最大（MF 系数 PKY2）' },
       { key: 'camberCoeff', label: '外倾刚度系数 Kγ/Fz', unit: '1/rad', step: 0.05 },
       { key: 'rollingResistance', label: '滚动阻力系数', unit: '-', step: 0.001 },
       { key: 'pneumaticTrail', label: '轮胎拖距', unit: 'm', step: 0.001 },
@@ -145,8 +154,11 @@ const SECTIONS: Section[] = [
         title: '驱动形式',
         fields: [
           { key: 'driveType', label: '驱动形式', type: 'select', options: [{ value: 'FWD', label: '前驱 FWD' }, { value: 'RWD', label: '后驱 RWD' }, { value: 'AWD', label: '四驱 AWD' }] },
+          { key: 'transmission', label: '变速器类型', type: 'select', options: [{ value: 'AT', label: 'AT 液力变矩器' }, { value: 'DCT', label: 'DCT 双离合' }, { value: 'EV', label: 'EV 电机直驱' }] },
           { key: 'frontTorqueSplit', label: 'AWD 前轴扭矩比例', unit: '0–1', step: 0.05 },
-          { key: 'lsdCoupling', label: '限滑差速器耦合系数', unit: 'N·m·s/rad', step: 5, help: '0 为开式差速器' },
+          { key: 'lsdPreload', label: '限滑差速器预紧力矩', unit: 'N·m', step: 5, help: '预紧、锁止系数、粘性系数全为 0 时为开式差速器' },
+          { key: 'lsdBias', label: '限滑差速器锁止系数', unit: '0–1', step: 0.05, help: '锁止力矩与输入力矩之比' },
+          { key: 'lsdCoupling', label: '限滑差速器粘性系数', unit: 'N·m·s/rad', step: 5 },
           { key: 'wheelInertia', label: '车轮转动惯量（每轮）', unit: 'kg·m²', step: 0.05 },
         ],
       },
@@ -158,6 +170,7 @@ const SECTIONS: Section[] = [
           { key: 'idleRpm', label: '怠速', unit: 'rpm', step: 50 },
           { key: 'redlineRpm', label: '断油转速', unit: 'rpm', step: 100 },
           { key: 'engineInertia', label: '曲轴转动惯量', unit: 'kg·m²', step: 0.01 },
+          { key: 'regenTorque', label: '电机最大回馈力矩（EV）', unit: 'N·m', step: 5 },
           { key: 'frictionTorque0', label: '倒拖扭矩常数项', unit: 'N·m', step: 1 },
           { key: 'frictionTorqueK', label: '倒拖扭矩随转速增量', unit: 'N·m/krpm', step: 0.5 },
         ],
@@ -191,6 +204,14 @@ const SECTIONS: Section[] = [
         { key: 'rearGain', label: '后轮制动效能（每轮）', unit: 'N·m/MPa', step: 5 },
         { key: 'timeConstant', label: '建压时间常数', unit: 's', step: 0.01 },
       ],
+    }, {
+      title: '制动盘热模型',
+      fields: [
+        { key: 'discHeatFront', label: '前制动盘热容', unit: 'J/K', step: 100, help: '质量 × 比热容（铸铁约 460 J/(kg·K)）' },
+        { key: 'discHeatRear', label: '后制动盘热容', unit: 'J/K', step: 100 },
+        { key: 'discCooling', label: '散热系数（30 m/s）', unit: 'W/K', step: 1 },
+        { key: 'fadeTemp', label: '热衰退起始温度', unit: '°C', step: 10 },
+      ],
     }],
   },
   {
@@ -201,6 +222,16 @@ const SECTIONS: Section[] = [
         { key: 'ratio', label: '转向系传动比', unit: '-', step: 0.1 },
         { key: 'maxWheelAngle', label: '方向盘最大转角', unit: 'deg', step: 10 },
         { key: 'ackermann', label: '阿克曼率', unit: '0–1', step: 0.05 },
+        { key: 'compliance', label: '转向系柔度', unit: 'deg/100Nm', step: 0.01, help: '每 100 N·m 主销总力矩引起的前轮转角，是不足转向度的主要来源之一' },
+      ],
+    }, {
+      title: '主销定位与手感',
+      fields: [
+        { key: 'mechanicalTrail', label: '主销后倾拖距', unit: 'm', step: 0.002 },
+        { key: 'scrubRadius', label: '主销偏移距', unit: 'm', step: 0.002, help: '接地点在主销外侧为正；负值有助于对开路面制动稳定' },
+        { key: 'kingpinInclination', label: '主销内倾角', unit: 'deg', step: 0.5 },
+        { key: 'friction', label: '转向系摩擦（方向盘处）', unit: 'N·m', step: 0.1 },
+        { key: 'assist', label: '助力倍数（驻车）', unit: '-', step: 0.5 },
       ],
     }],
   },
@@ -214,6 +245,8 @@ const SECTIONS: Section[] = [
         { key: 'clFront', label: '前轴升力系数（负为下压力）', unit: '-', step: 0.01 },
         { key: 'clRear', label: '后轴升力系数（负为下压力）', unit: '-', step: 0.01 },
         { key: 'height', label: '风阻作用点高度', unit: 'm', step: 0.01 },
+        { key: 'cyBeta', label: '侧向力系数斜率', unit: '1/rad', step: 0.1 },
+        { key: 'cnBeta', label: '横摆力矩系数斜率', unit: '1/rad', step: 0.05, help: '正值表示侧风使车头顺风偏转' },
       ],
     }],
   },
@@ -238,15 +271,39 @@ export class ParamEditor {
   private side: HTMLDivElement;
   private header: HTMLDivElement;
   private charts: Plot[] = [];
+  private preview: Animator;
+  private previewBox = h('div', { class: 'anim-box pv' });
+  private pvTimer = 0;
+  private info = h('div', { class: 'pe-side' });
+  private filter = '';
 
   constructor(private store: VehicleStore) {
+    this.preview = new Animator(this.previewBox);
+    this.preview.active = false;
+    this.preview.setScene({ road: { mu: 1 } });
+    this.preview.setCameraMode('orbit');
+    this.preview.setView({ d: 7.4, az: 0.62, el: 0.17, h: 0.6 });
+    const xr = h('button', { class: 'tool-btn', title: '透视底盘', onclick: () => { this.preview.xray = !this.preview.xray; xr.classList.toggle('active', this.preview.xray); } }, icon('layers', 17));
+    this.previewBox.append(h('div', { class: 'tool-bar' }, xr));
+    this.preview.start();
     this.header = h('div', { class: 'pe-header card' });
     this.nav = h('div', { class: 'pe-nav card' });
     this.form = h('div', { class: 'pe-form' });
-    this.side = h('div', { class: 'pe-side' });
+    this.side = h('div', { class: 'pe-side' }, this.previewBox, this.info);
     this.el = h('div', { class: 'view pe' }, this.header, h('div', { class: 'pe-body' }, this.nav, this.form, this.side));
     store.onChange(() => this.refreshHeader());
     this.render();
+  }
+
+  setVisible(v: boolean) { this.preview.active = v; if (v) this.preview.resize(); }
+
+  /** 三维预览随参数更新（防抖） */
+  private refreshPreview(delay = 220) {
+    clearTimeout(this.pvTimer);
+    this.pvTimer = window.setTimeout(() => {
+      const v = this.v;
+      try { this.preview.setVehicles([{ id: JSON.stringify(v), vp: v }]); this.preview.setFrames([restFrame(v)]); } catch (e) { console.error(e); }
+    }, delay);
   }
 
   private get v() {
@@ -258,6 +315,7 @@ export class ParamEditor {
     this.renderNav();
     this.renderForm();
     this.renderSide();
+    this.refreshPreview(0);
   }
 
   private refreshHeader() {
@@ -269,8 +327,9 @@ export class ParamEditor {
         this.store.select((e.target as HTMLSelectElement).value);
         this.renderForm();
         this.renderSide();
+        this.refreshPreview(0);
       },
-    }, this.store.list.map((x) => h('option', { value: x.id, selected: x.id === v.id }, (x.builtin ? '★ ' : '') + x.name)));
+    }, this.store.list.map((x) => h('option', { value: x.id, selected: x.id === v.id }, x.name + (x.builtin ? '' : '（自定义）'))));
     const fileIn = h('input', {
       type: 'file', accept: '.json,application/json', style: { display: 'none' },
       onchange: async (e: Event) => {
@@ -300,11 +359,11 @@ export class ParamEditor {
 
   private renderNav() {
     clear(this.nav);
-    this.nav.appendChild(h('div', { class: 'pe-nav-head' }, '车辆子系统'));
+    this.nav.appendChild(h('input', { type: 'text', class: 'pe-search', placeholder: '搜索参数', value: this.filter, oninput: (e: Event) => { this.filter = (e.target as HTMLInputElement).value.trim(); this.renderForm(); } }));
     for (const s of SECTIONS) {
       this.nav.appendChild(h('button', {
         class: 'pe-nav-item' + (s.id === this.section ? ' active' : ''),
-        onclick: () => { this.section = s.id; this.renderNav(); this.renderForm(); this.renderSide(); },
+        onclick: () => { this.section = s.id; this.filter = ''; this.renderNav(); this.renderForm(); this.renderSide(); },
       }, icon(s.icon, 17), s.title));
     }
   }
@@ -312,13 +371,24 @@ export class ParamEditor {
   private renderForm() {
     clear(this.form);
     const v = this.v;
+    if (this.filter) {
+      const q = this.filter.toLowerCase();
+      let n = 0;
+      for (const s of SECTIONS) {
+        const rows = s.groups.flatMap((g) => g.fields).filter((f) => (f.label + f.key + s.title).toLowerCase().includes(q)).map((f) => this.input(s.obj(v), f, s.id));
+        if (rows.length) { n += rows.length; this.form.appendChild(this.group(s.en, s.title, rows)); }
+      }
+      if (!n) this.form.appendChild(h('div', { class: 'card empty' }, `没有找到「${this.filter}」相关参数`));
+      return;
+    }
     const sec = SECTIONS.find((s) => s.id === this.section)!;
     const obj = sec.obj(v);
+    if (sec.chart === 'tire') this.form.appendChild(this.tirCard(obj as TireParams));
     if (sec.id === 'body') {
       this.form.appendChild(this.group('Profile', '基本信息', [
         this.input(v, { key: 'name', label: '车型名称', type: 'text' }),
         this.input(v, { key: 'description', label: '描述', type: 'textarea' }),
-        this.input(v, { key: 'bodyStyle', label: '车身造型（动画）', type: 'select', options: [{ value: 'sedan', label: '三厢轿车' }, { value: 'hatch', label: '两厢车' }, { value: 'suv', label: 'SUV' }, { value: 'coupe', label: '跑车' }] }),
+        this.input(v, { key: 'bodyStyle', label: '车身造型（动画）', type: 'select', options: [{ value: 'sedan', label: '三厢轿车' }, { value: 'hatch', label: '两厢车' }, { value: 'suv', label: 'SUV' }, { value: 'coupe', label: '跑车' }, { value: 'ev', label: '纯电轿跑' }] }),
         this.input(v, { key: 'color', label: '车身颜色', type: 'color' }),
       ]));
     }
@@ -326,16 +396,45 @@ export class ParamEditor {
     if (v.builtin) this.form.appendChild(h('p', { class: 'pe-tip' }, '提示：内置车型的修改会自动保存在浏览器中，可随时「恢复出厂参数」。建议先「复制为新车型」再改，方便对比。'));
   }
 
+  /** 导入 .tir 轮胎属性文件 */
+  private tirCard(tp: TireParams): HTMLElement {
+    const file = h('input', { type: 'file', accept: '.tir,.txt', style: { display: 'none' }, onchange: async (e: Event) => {
+      const f = (e.target as HTMLInputElement).files?.[0]; if (!f) return;
+      try {
+        const c = parseTir(await f.text());
+        tp.tir = c; tp.tirName = f.name;
+        if (c.UNLOADED_RADIUS) tp.unloadedRadius = c.UNLOADED_RADIUS;
+        if (c.VERTICAL_STIFFNESS) tp.verticalStiffness = c.VERTICAL_STIFFNESS;
+        if (c.VERTICAL_DAMPING) tp.verticalDamping = c.VERTICAL_DAMPING;
+        if (c.WIDTH) tp.width = c.WIDTH;
+        if (c.FNOMIN) tp.nominalLoad = c.FNOMIN;
+        toast(`已导入 ${f.name}（${Object.keys(c).length} 个系数）`);
+        this.store.touch(); this.render();
+      } catch (err) { toast('导入失败：' + (err as Error).message, 'error'); }
+    } });
+    return h('section', { class: 'pe-group card' }, secHead('Tyre data', '轮胎数据来源', tp.tir ? h('button', { class: 'link', onclick: () => { delete tp.tir; delete tp.tirName; this.store.touch(); this.render(); } }, '改回设计参数') : null),
+      h('div', { class: 'tir-row' }, h('p', null, tp.tir ? h('b', null, `正在使用 ${tp.tirName ?? '导入的 .tir'}`) : '正在使用下方的设计参数换算 MF6.1 系数。', h('br'), tp.tir ? '下方魔术公式的附着、刚度与形状参数不再生效；尺寸、松弛长度、滚阻仍有效。' : '有实测数据时，可以直接导入 MF5.2 / MF6.1 的 .tir 文件。'), h('button', { class: 'btn', onclick: () => file.click() }, '导入 .tir'), file));
+  }
+
   private group(en: string, title: string, rows: HTMLElement[]) {
     return h('section', { class: 'pe-group card' }, secHead(en, title), h('div', { class: 'pe-grid' }, rows));
   }
 
-  private input(obj: any, f: Field): HTMLElement {
-    const id = `f-${this.section}-${f.key}`;
+  private input(obj: any, f: Field, section = this.section): HTMLElement {
+    const id = `f-${section}-${f.key}`;
     const val = obj[f.key];
+    // 内置车型：与出厂值不同的参数显示圆点，点击恢复
+    const fac = BUILTIN_VEHICLES.find((b) => b.id === this.v.id);
+    const sec = SECTIONS.find((s) => s.id === section);
+    const ref = fac && sec && obj !== this.v ? sec.obj(fac)?.[f.key] : undefined;
+    const dot = h('button', { class: 'mod-dot', title: `出厂值 ${ref}，点击恢复`, onclick: () => { obj[f.key] = JSON.parse(JSON.stringify(ref)); this.store.touch(); this.renderForm(); this.renderSide(); this.refreshPreview(); } });
+    const mark = () => { dot.style.display = ref !== undefined && JSON.stringify(obj[f.key]) !== JSON.stringify(ref) ? '' : 'none'; };
+    mark();
     const changed = () => {
       this.store.touch();
       this.renderSide();
+      this.refreshPreview();
+      mark();
     };
     let ctrl: HTMLElement;
     switch (f.type) {
@@ -386,26 +485,28 @@ export class ParamEditor {
         });
     }
     return h('div', { class: 'pe-row' + (f.type === 'array' || f.type === 'textarea' ? ' wide' : '') },
-      h('label', { for: id, title: f.help ?? '' }, f.label, f.help ? h('span', { class: 'help', title: f.help }, ' ⓘ') : null),
+      h('label', { for: id, title: f.help ?? '' }, dot, f.label, f.help ? h('span', { class: 'help', title: f.help }, ' ⓘ') : null),
       ctrl,
       h('span', { class: 'unit' }, f.unit ?? ''));
   }
 
   private renderSide() {
-    clear(this.side);
+    this.charts.forEach((c) => c.destroy());
+    clear(this.info);
     this.charts = [];
     const v = this.v;
     let d;
     try { d = computeDerived(v); } catch { return; }
     const sec = SECTIONS.find((s) => s.id === this.section)!;
     const row = (k: string, val: string) => h('tr', null, h('td', null, k), h('td', null, val));
-    this.side.appendChild(h('div', { class: 'card' },
+    this.info.appendChild(h('div', { class: 'card' },
       secHead('Summary', '整车特性（线性估算）'),
       h('table', { class: 'kv' },
         row('整备质量', `${fmt(d.totalMass, 0)} kg`),
         row('前/后轴荷', `${fmt(d.frontWeightPct, 1)} / ${fmt(100 - d.frontWeightPct, 1)} %`),
         row('整车质心高度', `${fmt(d.hTotal, 3)} m`),
         row('偏频 前/后', `${fmt(d.rideFreqFront, 2)} / ${fmt(d.rideFreqRear, 2)} Hz`),
+        row('静态稳定系数 SSF', fmt(d.trackWidthRatio, 2)),
         row('侧倾刚度前轴占比', `${fmt(d.rollStiffnessFrontPct, 1)} %`),
         row('侧倾梯度', `${fmt(d.rollGradient, 2)} deg/g`),
         row('不足转向度', `${fmt(d.understeerGradient, 2)} deg/g`),
@@ -416,6 +517,10 @@ export class ParamEditor {
         row('理论最高车速', `${fmt(d.topSpeedKph, 0)} km/h`),
         row('前轴制动力分配', `${fmt(d.brakeFrontPct, 1)} %`),
       )));
+    const mx = Math.max(0.2, ...d.usBudget.map((b) => Math.abs(b.value)));
+    if (['body', 'suspFront', 'suspRear', 'steering', 'tireFront', 'tireRear'].includes(sec.id)) this.info.appendChild(h('div', { class: 'card' }, secHead('Understeer budget', '不足转向度构成'),
+      h('div', { class: 'budget' }, d.usBudget.map((b) => h('div', { class: 'tor-row' }, h('span', null, b.label), h('div', { class: 'tor-bar' }, h('i', { style: { background: b.value >= 0 ? '#0071e3' : '#c93400', left: b.value < 0 ? `${50 + (b.value / mx) * 50}%` : '50%', width: `${(Math.abs(b.value) / mx) * 50}%` } })), h('span', { class: 'num' }, `${b.value >= 0 ? '+' : '−'}${Math.abs(b.value).toFixed(2)}`)))),
+      h('div', { class: 'hint' }, `合计 ${fmt(d.understeerGradient, 2)} deg/g。正值增加不足转向。`)));
     if (sec.chart === 'tire') this.tireCharts(sec.obj(v) as TireParams);
     if (sec.chart === 'engine') this.engineChart(v);
     if (sec.chart === 'damper') this.damperChart(sec.obj(v) as AxleSuspension);
@@ -423,7 +528,7 @@ export class ParamEditor {
 
   private chartCard(title: string): HTMLDivElement {
     const box = h('div', { class: 'chart-box' });
-    this.side.appendChild(h('div', { class: 'card' }, h('h3', null, title), box));
+    this.info.appendChild(h('div', { class: 'card' }, h('h3', null, title), box));
     return box;
   }
 
@@ -431,13 +536,13 @@ export class ParamEditor {
     const tm = new TireModel(tp);
     const loads = [0.5, 1, 1.5].map((f) => f * tp.nominalLoad);
     const colors = ['#0071e3', '#c93400', '#248a3d'];
-    const out = { fx: 0, fy: 0, mz: 0 };
-    const sy: Series[] = [], sx: Series[] = [];
+    const out = newTireOutput();
+    const sy: Series[] = [], sx: Series[] = [], sm: Series[] = [];
     loads.forEach((fz, k) => {
-      const a: number[] = [], fy: number[] = [], kk: number[] = [], fx: number[] = [];
+      const a: number[] = [], fy: number[] = [], mz: number[] = [], kk: number[] = [], fx: number[] = [];
       for (let deg = 0; deg <= 15; deg += 0.25) {
-        tm.compute(0, Math.tan((deg * Math.PI) / 180), 0, fz, 1, out);
-        a.push(deg); fy.push(out.fy);
+        tm.compute(0, -Math.tan((deg * Math.PI) / 180), 0, fz, 1, out);
+        a.push(deg); fy.push(out.fy); mz.push(-out.mz);
       }
       for (let s = -0.5; s <= 0.5001; s += 0.01) {
         tm.compute(s, 0, 0, fz, 1, out);
@@ -445,18 +550,22 @@ export class ParamEditor {
       }
       const label = `Fz=${(fz / 1000).toFixed(1)} kN`;
       sy.push({ x: a, y: fy, color: colors[k], label });
+      sm.push({ x: a, y: mz, color: colors[k], label });
       sx.push({ x: kk, y: fx, color: colors[k], label });
     });
     const p1 = new Plot(this.chartCard('侧向力 Fy – 侧偏角'));
     p1.setData({ series: sy, xLabel: '侧偏角 (deg)', yLabel: 'Fy (N)' });
     const p2 = new Plot(this.chartCard('纵向力 Fx – 滑移率'));
     p2.setData({ series: sx, xLabel: '滑移率 (-)', yLabel: 'Fx (N)' });
+    const p4 = new Plot(this.chartCard('回正力矩 – 侧偏角'));
+    p4.setData({ series: sm, xLabel: '侧偏角 (deg)', yLabel: 'N·m' });
+    this.charts.push(p4);
     // 联合工况摩擦圆
     const sc: Series[] = [];
     [0, 2, 4, 8].forEach((deg, k) => {
       const fx: number[] = [], fy: number[] = [];
       for (let s = -0.3; s <= 0.3001; s += 0.005) {
-        tm.compute(s, Math.tan((deg * Math.PI) / 180), 0, tp.nominalLoad, 1, out);
+        tm.compute(s, -Math.tan((deg * Math.PI) / 180), 0, tp.nominalLoad, 1, out);
         fx.push(out.fx); fy.push(out.fy);
       }
       sc.push({ x: fy, y: fx, color: ['#aeaeb2', '#0071e3', '#c93400', '#248a3d'][k], label: `α=${deg}°` });
@@ -510,6 +619,14 @@ export class ParamEditor {
       const f = a <= s.damperKnee ? coef * vv : Math.sign(vv) * (coef * s.damperKnee + coef * s.damperHighRatio * (a - s.damperKnee));
       xs.push(vv); ys.push(f);
     }
+    // K&C：轮跳引起的外倾、前束与侧倾中心变化
+    const kz: number[] = [], kc: number[] = [], kt: number[] = [], kr: number[] = [];
+    for (let z = -s.reboundTravel; z <= s.bumpTravel + 1e-9; z += 0.0025) { kz.push(z * 1000); kc.push(s.camberStatic + s.camberGain * z); kt.push(s.toeStatic + s.bumpSteer * z); kr.push((s.rollCenterHeight - s.rollCenterRate * z) * 1000); }
+    const pk = new Plot(this.chartCard('K&C：外倾与前束 – 轮跳'));
+    pk.setData({ series: [{ x: kz, y: kc, color: '#0071e3', label: '外倾角 deg' }, { x: kz, y: kt, color: '#c93400', label: '前束 deg' }], xLabel: '轮跳 (mm，压缩为正)', yLabel: '' });
+    const pr = new Plot(this.chartCard('K&C：侧倾中心高度 – 轮跳'));
+    pr.setData({ series: [{ x: kz, y: kr, color: '#0071e3', label: '侧倾中心高度 mm' }], xLabel: '轮跳 (mm，压缩为正)', yLabel: '' });
+    this.charts.push(pk, pr);
     const p = new Plot(this.chartCard('减振器力 – 速度（压缩为正）'));
     p.setData({ series: [{ x: xs, y: ys, color: '#0071e3', label: '阻尼力 N' }], xLabel: '速度 (m/s)', yLabel: 'N' });
     const cx: number[] = [], cy: number[] = [];

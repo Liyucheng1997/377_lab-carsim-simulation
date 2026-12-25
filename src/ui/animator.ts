@@ -1,495 +1,322 @@
-// 三维动画器（Three.js）：场景、道路、桩桶、车辆、相机
+// 三维视图：场景、车辆、动态效果与相机
 import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { SceneDesc } from '../core/types';
+import type { SceneDesc, SimResult } from '../core/types';
 import type { VehicleParams } from '../core/params';
 import { Road } from '../core/road';
 import { CarRig, type CarFrame } from './carModel';
+import { Cockpit, type DashData } from './car/cockpit';
+import { DAY, Environment, NIGHT } from './world/environment';
+import { buildScene, disposeTree } from './world/track';
+import { SkidMarks, Smoke, Trail, skidIntensity, wheelGeometry } from './world/effects';
 
-export type CameraMode = 'chase' | 'orbit' | 'top' | 'side' | 'driver' | 'front';
+export type CameraMode = 'chase' | 'orbit' | 'wheel' | 'driver' | 'side' | 'front' | 'top' | 'tv';
 
-export const CAMERA_MODES: { id: CameraMode; label: string }[] = [
-  { id: 'chase', label: '跟随' },
-  { id: 'orbit', label: '自由' },
-  { id: 'side', label: '侧视' },
-  { id: 'front', label: '前视' },
-  { id: 'top', label: '俯视' },
-  { id: 'driver', label: '驾驶员' },
+export const CAMERA_MODES: { id: CameraMode; label: string; hint: string }[] = [
+  { id: 'chase', label: '跟随', hint: '随车头方向跟随，可拖拽旋转、滚轮缩放' },
+  { id: 'orbit', label: '自由', hint: '方位固定，不随车头转动' },
+  { id: 'driver', label: '驾驶舱', hint: '驾驶员视角' },
+  { id: 'wheel', label: '车轮', hint: '前轮特写，观察转角、轮跳与滑移' },
+  { id: 'side', label: '侧视', hint: '观察俯仰与悬架' },
+  { id: 'front', label: '前视', hint: '观察侧倾' },
+  { id: 'top', label: '俯视', hint: '观察轨迹与侧偏' },
+  { id: 'tv', label: '场边', hint: '赛道旁固定机位' },
 ];
-
-// 场景配色：浅色 = 明亮摄影棚；深色 = 夜间试验场。随 <html data-theme> 切换
-interface Palette {
-  sky: [string, string, string];
-  fog: number;
-  ground: string;
-  gridMajor: string;
-  gridMinor: string;
-  noise: number;
-  road: number;
-  edge: number;
-  uneven: number;
-  ice: number;
-  path: number;
-  trail: number;
-  hemi: [number, number, number];
-  sun: number;
-  env: number;
-}
-const LIGHT: Palette = {
-  sky: ['#ffffff', '#f7f7f9', '#ececf0'], fog: 0xf3f4f7,
-  ground: '#e6e6ea', gridMajor: 'rgba(0,0,0,0.10)', gridMinor: 'rgba(0,0,0,0.04)', noise: 8,
-  road: 0xc4c6cc, edge: 0xffffff, uneven: 0xb6b8bf, ice: 0xd6ecff,
-  path: 0x8e8e93, trail: 0x0071e3, hemi: [0xffffff, 0xd8d8de, 0.9], sun: 1.9, env: 0.55,
+/** 各模式的默认球坐标：方位角（相对车头或世界）、俯角、距离、视野 */
+const PRESET: Record<string, { az: number; el: number; d: number; fov: number; h: number }> = {
+  chase: { az: Math.PI, el: 0.2, d: 7.8, fov: 46, h: 0.42 },
+  orbit: { az: Math.PI * 0.2, el: 0.2, d: 8.2, fov: 38, h: 0.45 },
+  side: { az: -Math.PI / 2, el: 0.05, d: 10.5, fov: 30, h: 0.7 },
+  front: { az: 0, el: 0.07, d: 9, fov: 30, h: 0.7 },
+  top: { az: Math.PI, el: 1.5, d: 34, fov: 42, h: 0 },
 };
-const DARK: Palette = {
-  sky: ['#000000', '#0b0b0d', '#1c1c1e'], fog: 0x111113,
-  ground: '#1c1c1e', gridMajor: 'rgba(255,255,255,0.10)', gridMinor: 'rgba(255,255,255,0.04)', noise: 6,
-  road: 0x3a3a3c, edge: 0xaeaeb2, uneven: 0x48484a, ice: 0x29466a,
-  path: 0x8e8e93, trail: 0x0a84ff, hemi: [0xcfd8ff, 0x202024, 0.55], sun: 1.3, env: 0.35,
-};
-const currentPalette = (): Palette => (document.documentElement.dataset.theme === 'dark' ? DARK : LIGHT);
+const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 
 export class Animator {
   readonly el: HTMLDivElement;
-  private renderer: THREE.WebGLRenderer;
+  readonly renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  private camera: THREE.PerspectiveCamera;
-  private controls: OrbitControls;
-  private sun: THREE.DirectionalLight;
-  private sceneGroup = new THREE.Group();
-  private cars: { id: string; rig: CarRig }[] = [];
-  private trail: THREE.Line;
-  private trailPos: Float32Array;
-  private trailN = 0;
-  private mode: CameraMode = 'chase';
-  private lastTarget = new THREE.Vector3();
-  private chaseYaw = 0;
-  private running = false;
-  private needsFit = true;
+  private camera = new THREE.PerspectiveCamera(48, 1, 0.08, 9000);
+  private env: Environment;
+  private world: THREE.Group | null = null;
+  private cars: { id: string; rig: CarRig; cockpit?: Cockpit }[] = [];
+  private skid = new SkidMarks();
+  private smoke = new Smoke();
+  private trail = new Trail();
   private road: Road | null = null;
-  showForces = false;
-  active = true;
-  private pal: Palette = currentPalette();
-  private ground!: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial>;
-  private hemi!: THREE.HemisphereLight;
   private lastScene: SceneDesc | null = null;
+  private mode: CameraMode = 'chase';
+  private view = { ...PRESET.chase };
+  private heading = 0;
+  private snap = true; // 下一帧直接就位，不做平滑
+  private target = new THREE.Vector3();
+  private lastFrame: CarFrame | null = null;
+  private tv = new THREE.Vector3(); private tvOk = false;
+  private running = false;
+  private hot = 60; // 剩余需渲染的帧数
+  private lastT = 0;
+  private slow = 0;
+  private dpr = Math.min(2, window.devicePixelRatio);
+  active = true;
+  private forces = false;
+  private xray_ = false;
+  private trailOn = true;
 
   constructor(parent: HTMLElement) {
     this.el = document.createElement('div');
     this.el.className = 'animator';
     parent.appendChild(this.el);
-    this.renderer = new THREE.WebGLRenderer({ antialias: true });
-    this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(this.dpr);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.NeutralToneMapping;
-    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.el.appendChild(this.renderer.domElement);
-
-    this.camera = new THREE.PerspectiveCamera(45, 1, 0.1, 5000);
-    this.camera.position.set(-8, 3, 6);
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = true;
-    this.controls.maxPolarAngle = Math.PI * 0.495;
-    this.controls.enabled = false;
-    this.controls.addEventListener('start', () => {
-      if (this.mode !== 'orbit') this.setCameraMode('orbit');
-    });
-
-    this.scene.background = skyTexture(this.pal);
-    // 环境光照贴图：让车漆与金属轮辋有真实反射
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = this.pal.env;
-    this.scene.fog = new THREE.Fog(this.pal.fog, 180, 1300);
-    this.hemi = new THREE.HemisphereLight(this.pal.hemi[0], this.pal.hemi[1], this.pal.hemi[2]);
-    this.scene.add(this.hemi);
-    this.sun = new THREE.DirectionalLight(0xfff6ec, this.pal.sun);
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
-    const sc = this.sun.shadow.camera;
-    sc.left = -25; sc.right = 25; sc.top = 25; sc.bottom = -25; sc.near = 1; sc.far = 120;
-    this.sun.shadow.bias = -0.0004;
-    this.scene.add(this.sun, this.sun.target);
-
-    // 地面：试验场沥青 + 10 m 网格
-    this.ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(8000, 8000),
-      new THREE.MeshStandardMaterial({ map: gridTexture(this.pal), roughness: 0.95, metalness: 0 }),
-    );
-    this.ground.rotation.x = -Math.PI / 2;
-    this.ground.receiveShadow = true;
-    this.scene.add(this.ground);
-    this.scene.add(this.sceneGroup);
-
-    this.trailPos = new Float32Array(3 * 20000);
-    const tg = new THREE.BufferGeometry();
-    tg.setAttribute('position', new THREE.BufferAttribute(this.trailPos, 3));
-    tg.setDrawRange(0, 0);
-    this.trail = new THREE.Line(tg, new THREE.LineBasicMaterial({ color: this.pal.trail }));
-    this.trail.frustumCulled = false;
-    this.scene.add(this.trail);
-    window.addEventListener('vdlab-theme', () => this.applyTheme());
-
+    this.env = new Environment(this.scene, this.renderer);
+    this.applyMood();
+    this.scene.add(this.skid.mesh, this.smoke.points, this.trail.mesh);
+    window.addEventListener('vdlab-theme', () => { this.applyMood(); this.setScene(this.lastScene); });
     new ResizeObserver(() => this.resize()).observe(this.el);
     this.resize();
+    this.bindPointer();
   }
+
+  private get night() { return document.documentElement.dataset.theme === 'dark'; }
+  private applyMood() {
+    this.env.apply(this.night ? NIGHT : DAY);
+    this.smoke.setColor(this.night ? 0x6d7480 : 0xe4e7eb);
+    for (const c of this.cars) c.rig.body.setHeadlights(this.night);
+    this.invalidate();
+  }
+
+  invalidate(n = 40) { this.hot = Math.max(this.hot, n); }
 
   start() {
     if (this.running) return;
     this.running = true;
-    const loop = () => {
+    const loop = (ts: number) => {
       if (!this.running) return;
       requestAnimationFrame(loop);
-      if (!this.active) return;
-      if (this.mode === 'orbit') this.controls.update();
+      if (!this.active) { this.lastT = 0; return; }
+      const dt = this.lastT ? Math.min(0.1, (ts - this.lastT) / 1000) : 0.016;
+      this.lastT = ts;
+      if (this.smoke.active) { this.smoke.update(dt); this.invalidate(2); }
+      if (this.hot <= 0) return;
+      this.hot--;
+      this.placeCamera(dt);
       this.renderer.render(this.scene, this.camera);
+      // 连续掉帧时逐级降低像素比
+      if (dt > 0.034) this.slow++; else this.slow = Math.max(0, this.slow - 0.5);
+      if (this.slow > 45 && this.dpr > 1) { this.dpr = Math.max(1, this.dpr - 0.5); this.renderer.setPixelRatio(this.dpr); this.resize(); this.slow = 0; }
     };
-    loop();
+    requestAnimationFrame(loop);
   }
+
+  /** 立即渲染一帧（截图、测试用） */
+  renderNow() { this.placeCamera(0.016); this.renderer.render(this.scene, this.camera); }
+  screenshot(): string { this.renderNow(); return this.renderer.domElement.toDataURL('image/png'); }
 
   resize() {
     const r = this.el.getBoundingClientRect();
-    const w = Math.max(10, r.width), hgt = Math.max(10, r.height);
-    this.renderer.setSize(w, hgt, false);
+    const w = Math.max(10, r.width), h = Math.max(10, r.height);
+    this.renderer.setSize(w, h, false);
     this.renderer.domElement.style.width = w + 'px';
-    this.renderer.domElement.style.height = hgt + 'px';
-    this.camera.aspect = w / hgt;
+    this.renderer.domElement.style.height = h + 'px';
+    this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.smoke.setHeight(h * this.dpr * 0.9);
+    this.invalidate();
   }
 
-  /** 主题切换：天空、雾、地面、灯光、道路配色 */
-  private applyTheme() {
-    const pal = currentPalette();
-    if (pal === this.pal) return;
-    this.pal = pal;
-    (this.scene.background as THREE.Texture | null)?.dispose();
-    this.scene.background = skyTexture(pal);
-    (this.scene.fog as THREE.Fog).color.setHex(pal.fog);
-    this.scene.environmentIntensity = pal.env;
-    this.hemi.color.setHex(pal.hemi[0]);
-    this.hemi.groundColor.setHex(pal.hemi[1]);
-    this.hemi.intensity = pal.hemi[2];
-    this.sun.intensity = pal.sun;
-    this.ground.material.map?.dispose();
-    this.ground.material.map = gridTexture(pal);
-    this.ground.material.needsUpdate = true;
-    (this.trail.material as THREE.LineBasicMaterial).color.setHex(pal.trail);
-    const fit = this.needsFit;
-    this.setScene(this.lastScene);
-    this.needsFit = fit;
+  // ---------------------------------------------------------------- 相机交互
+  private bindPointer() {
+    const c = this.renderer.domElement;
+    c.style.touchAction = 'none';
+    const pts = new Map<number, { x: number; y: number }>();
+    let pinch = 0;
+    c.addEventListener('pointerdown', (e) => { pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); c.setPointerCapture(e.pointerId); c.classList.add('grab'); });
+    const up = (e: PointerEvent) => { pts.delete(e.pointerId); pinch = 0; if (!pts.size) c.classList.remove('grab'); };
+    c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
+    c.addEventListener('pointermove', (e) => {
+      const p = pts.get(e.pointerId); if (!p) return;
+      const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY;
+      if (this.mode === 'tv') return;
+      if (pts.size === 2) { const [a, b] = [...pts.values()], d = Math.hypot(a.x - b.x, a.y - b.y); if (pinch) this.zoom(pinch / d); pinch = d; return; }
+      if (e.shiftKey || e.buttons === 4 || e.buttons === 2) this.view.h = Math.max(-0.2, Math.min(6, this.view.h + dy * 0.0016 * this.view.d));
+      else {
+        this.view.az -= dx * 0.0062;
+        this.view.el = Math.max(this.mode === 'driver' || this.mode === 'wheel' ? -0.5 : 0.015, Math.min(1.55, this.view.el + dy * 0.0052));
+      }
+      this.invalidate();
+    });
+    c.addEventListener('wheel', (e) => { e.preventDefault(); this.zoom(Math.exp(e.deltaY * 0.0011)); }, { passive: false });
+    c.addEventListener('contextmenu', (e) => e.preventDefault());
+    c.addEventListener('dblclick', () => this.setCameraMode(this.mode));
+  }
+  private zoom(k: number) {
+    if (this.mode === 'driver' || this.mode === 'tv') this.view.fov = Math.max(18, Math.min(95, this.view.fov * k));
+    else this.view.d = Math.max(2.6, Math.min(260, this.view.d * k));
+    this.invalidate();
   }
 
   setCameraMode(m: CameraMode) {
     this.mode = m;
-    this.controls.enabled = m === 'orbit';
-    this.needsFit = true;
+    this.view = m === 'driver' ? { az: 0, el: 0, d: 1, fov: 64, h: 0 } : m === 'wheel' ? { az: 0.95, el: 0.12, d: 1.9, fov: 46, h: 0 } : m === 'tv' ? { az: 0, el: 0, d: 1, fov: 1, h: 0.6 } : { ...PRESET[m] };
+    if (m === 'tv') this.view.fov = 40;
+    this.snap = true; this.tvOk = false;
+    for (const c of this.cars) if (c.cockpit) c.cockpit.group.visible = m === 'driver';
+    if (m === 'driver') this.ensureCockpit();
+    this.invalidate();
     this.el.dispatchEvent(new CustomEvent('cameramode', { detail: m }));
   }
+  get cameraMode() { return this.mode; }
+  setView(v: Partial<{ az: number; el: number; d: number; fov: number; h: number }>) { Object.assign(this.view, v); this.invalidate(); }
 
-  get cameraMode() {
-    return this.mode;
+  private ensureCockpit() {
+    const c = this.cars[0];
+    if (!c || c.cockpit) return;
+    c.cockpit = new Cockpit(c.rig.vp, c.rig.body.surface);
+    c.rig.bodyG.add(c.cockpit.group);
+    c.cockpit.group.visible = this.mode === 'driver';
   }
 
-  /** 设置场景（道路、桩桶、路面特征） */
+  private placeCamera(dt: number) {
+    const f = this.lastFrame; if (!f) { this.camera.position.set(-8, 3, 6); this.camera.lookAt(0, 0.5, 0); return; }
+    const cam = this.camera, v = this.view;
+    const rig = this.cars[0]?.rig;
+    const hc = rig ? rig.vp.body.cgHeight : 0.5;
+    const goal = new THREE.Vector3(f.X, f.Z - hc, -f.Y);
+    const jump = this.snap || goal.distanceTo(this.target) > 25;
+    this.target.copy(goal);
+    const dy = wrap(f.yaw - this.heading);
+    this.heading += jump ? dy : dy * (1 - Math.exp(-dt / 0.16));
+    this.snap = false;
+    let fov = v.fov;
+    cam.up.set(0, 1, 0);
+    if (this.mode === 'driver' && this.cars[0]?.cockpit && rig) {
+      rig.root.updateMatrixWorld(true);
+      const eye = this.cars[0].cockpit.eye.clone(), dir = new THREE.Vector3(Math.cos(v.el) * Math.cos(v.az), -Math.sin(v.el + 0.045), -Math.cos(v.el) * Math.sin(v.az));
+      cam.position.copy(rig.bodyG.localToWorld(eye.clone()));
+      const look = rig.bodyG.localToWorld(eye.add(dir.multiplyScalar(10)));
+      cam.up.set(0, 1, 0).applyQuaternion(rig.bodyG.quaternion);
+      cam.lookAt(look);
+    } else if (this.mode === 'wheel' && rig) {
+      rig.root.updateMatrixWorld(true);
+      const w = rig.wheels[0].hub.getWorldPosition(new THREE.Vector3());
+      const a = f.yaw + v.az;
+      cam.position.set(w.x + Math.cos(a) * Math.cos(v.el) * v.d, w.y + Math.sin(v.el) * v.d, w.z - Math.sin(a) * Math.cos(v.el) * v.d);
+      cam.position.y = Math.max(cam.position.y, f.zRoad[0] + 0.12);
+      cam.lookAt(w);
+    } else if (this.mode === 'tv') {
+      const d = this.tv.distanceTo(goal);
+      if (!this.tvOk || d > 75) this.pickTv(f);
+      cam.position.copy(this.tv);
+      cam.lookAt(goal.x, goal.y + 0.6, goal.z);
+      fov = Math.max(7, Math.min(50, (2 * Math.atan(4.2 / Math.max(6, this.tv.distanceTo(goal))) * 180) / Math.PI)) * (v.fov / 40);
+    } else {
+      const base = this.mode === 'orbit' ? 0 : this.heading;
+      const a = base + v.az, ce = Math.cos(v.el);
+      const ahead = this.mode === 'chase' ? 1.2 : 0;
+      const tx = goal.x + Math.cos(this.heading) * ahead, tz = goal.z - Math.sin(this.heading) * ahead, ty = goal.y + v.h;
+      cam.position.set(tx + Math.cos(a) * ce * v.d, ty + Math.sin(v.el) * v.d, tz - Math.sin(a) * ce * v.d);
+      if (this.road && !this.road.flat) cam.position.y = Math.max(cam.position.y, this.road.height(cam.position.x, -cam.position.z) + 0.3);
+      cam.position.y = Math.max(cam.position.y, goal.y + 0.18);
+      if (v.el > 1.35) cam.up.set(-Math.cos(a), 0, Math.sin(a));
+      cam.lookAt(tx, ty, tz);
+    }
+    if (Math.abs(cam.fov - fov) > 0.01) { cam.fov = fov; cam.updateProjectionMatrix(); }
+    this.env.follow(goal, cam.position);
+  }
+
+  private pickTv(f: CarFrame) {
+    // 沿行进方向前方约 45 m、道路外侧设机位
+    const c = Math.cos(f.yaw), s = Math.sin(f.yaw), p = this.lastScene?.path;
+    let x = f.X + c * 45, y = f.Y + s * 45, h = f.yaw;
+    if (p && p.x.length > 3) {
+      let bi = 0, bd = Infinity;
+      for (let i = 0; i < p.x.length; i++) { const d = (p.x[i] - x) ** 2 + (p.y[i] - y) ** 2; if (d < bd) { bd = d; bi = i; } }
+      const j = Math.min(p.x.length - 1, bi + 1), k = Math.max(0, j - 1);
+      x = p.x[bi]; y = p.y[bi]; h = Math.atan2(p.y[j] - p.y[k], p.x[j] - p.x[k]);
+    }
+    const off = (this.lastScene?.ribbonWidth ?? 8) / 2 + 5.5;
+    x += Math.sin(h) * off; y -= Math.cos(h) * off;
+    this.tv.set(x, (this.road ? this.road.height(x, y) : 0) + 1.9, -y);
+    this.tvOk = true;
+  }
+
+  // ---------------------------------------------------------------- 场景与车辆
   setScene(desc: SceneDesc | null) {
-    disposeGroup(this.sceneGroup);
+    if (this.world) { this.scene.remove(this.world); disposeTree(this.world); this.world = null; }
     this.lastScene = desc;
+    this.tvOk = false;
     if (!desc) { this.road = null; return; }
     this.road = new Road(desc.road);
-    const g = this.sceneGroup;
-    const pal = this.pal;
-    if (desc.path && desc.ribbonWidth) g.add(buildRibbon(desc.path.x, desc.path.y, desc.path.closed, desc.ribbonWidth, pal));
-    if (desc.path) {
-      const pts = desc.path.x.map((x, i) => new THREE.Vector3(x, 0.025, -desc.path!.y[i]));
-      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineDashedMaterial({ color: pal.path, dashSize: 1.2, gapSize: 1.6, transparent: true, opacity: 0.8 }));
-      line.computeLineDistances();
-      g.add(line);
-    }
-    if (desc.cones?.length) g.add(buildCones(desc.cones));
-    for (const p of desc.road.muPatches ?? []) {
-      const w = Math.min(p.x1, p.x0 + 2000) - p.x0, d = Math.min(p.y1, 30) - Math.max(p.y0, -30);
-      const m = new THREE.Mesh(
-        new THREE.PlaneGeometry(w, d),
-        new THREE.MeshStandardMaterial({ color: pal.ice, roughness: 0.12, metalness: 0.05, transparent: true, opacity: 0.85 }),
-      );
-      m.rotation.x = -Math.PI / 2;
-      m.position.set(p.x0 + w / 2, 0.018, -(Math.max(p.y0, -30) + d / 2));
-      m.receiveShadow = true;
-      g.add(m);
-    }
-    const road = this.road;
-    const ur = road.unevenRange();
-    if (ur) g.add(buildUneven(road, ur[0], ur[1], pal));
-    this.needsFit = true;
+    this.world = buildScene(desc, this.road, this.env.mood).group;
+    this.scene.add(this.world);
+    this.snap = true;
+    this.invalidate();
   }
 
   /** 设置车辆（第一辆为主车，其余为半透明对比车） */
   setVehicles(list: { id: string; vp: VehicleParams; ghost?: boolean; color?: string }[]) {
-    const key = (l: typeof list) => l.map((c) => c.id).join('|');
-    if (key(list) === this.cars.map((c) => c.id).join('|')) return;
-    for (const c of this.cars) { this.scene.remove(c.rig.root); c.rig.dispose(); }
+    const old = this.cars;
     this.cars = list.map((c) => {
-      const rig = new CarRig(c.vp, { ghost: c.ghost, color: c.color });
+      const k = old.findIndex((o) => o.id === c.id);
+      if (k >= 0) return old.splice(k, 1)[0];
+      const rig = new CarRig(c.vp, { ghost: c.ghost, color: c.color, aniso: this.renderer.capabilities.getMaxAnisotropy() });
+      rig.body.setHeadlights(this.night);
       this.scene.add(rig.root);
       return { id: c.id, rig };
     });
-    this.needsFit = true;
+    for (const o of old) { this.scene.remove(o.rig.root); o.cockpit?.dispose(); o.rig.dispose(); }
+    this.cars[0]?.rig.setXray(this.xray_);
+    if (this.mode === 'driver') this.ensureCockpit();
+    this.invalidate();
   }
 
-  setTrail(xs: ArrayLike<number>, ys: ArrayLike<number>, n: number) {
-    const step = Math.max(1, Math.ceil(n / 20000));
-    let k = 0;
-    for (let i = 0; i < n && k < 20000; i += step, k++) {
-      this.trailPos[3 * k] = xs[i];
-      this.trailPos[3 * k + 1] = 0.04;
-      this.trailPos[3 * k + 2] = -ys[i];
-    }
-    this.trailN = k;
-    const attr = this.trail.geometry.getAttribute('position') as THREE.BufferAttribute;
-    attr.needsUpdate = true;
-    this.trail.geometry.setDrawRange(0, k);
-    this.trail.geometry.computeBoundingSphere();
-  }
+  set showForces(v: boolean) { this.forces = v; this.invalidate(); }
+  get showForces() { return this.forces; }
+  set xray(v: boolean) { this.xray_ = v; this.cars[0]?.rig.setXray(v); if (this.lastFrame) this.setFrames([this.lastFrame]); this.invalidate(); }
+  get xray() { return this.xray_; }
+  set showTrail(v: boolean) { this.trailOn = v; this.trail.mesh.visible = v; this.invalidate(); }
+  get showTrail() { return this.trailOn; }
 
-  /** 实时模式：追加轨迹点 */
-  pushTrail(x: number, y: number) {
-    if (this.trailN >= 20000) {
-      this.trailPos.copyWithin(0, 3 * 5000);
-      this.trailN -= 5000;
-    }
-    const k = this.trailN++;
-    this.trailPos[3 * k] = x;
-    this.trailPos[3 * k + 1] = 0.04;
-    this.trailPos[3 * k + 2] = -y;
-    (this.trail.geometry.getAttribute('position') as THREE.BufferAttribute).needsUpdate = true;
-    this.trail.geometry.setDrawRange(0, this.trailN);
+  /** 载入整段结果：预生成轨迹与胎痕 */
+  setRun(r: SimResult | null) {
+    this.smoke.clear();
+    if (!r) { this.trail.clear(); this.skid.clear(); this.invalidate(); return; }
+    this.trail.fromRun(r); this.skid.fromRun(r);
+    this.invalidate();
   }
+  setRunIndex(k: number) { this.skid.setIndex(k); }
+  clearTrail() { this.trail.clear(); this.skid.clear(); this.smoke.clear(); }
 
-  clearTrail() {
-    this.trailN = 0;
-    this.trail.geometry.setDrawRange(0, 0);
-  }
-
-  setFrames(frames: CarFrame[]) {
+  /**
+   * @param playDt 本帧推进的仿真时间；为 0 表示静止或拖动，不产生烟雾
+   * @param live   实时驾驶：胎痕与轨迹随帧追加
+   */
+  setFrames(frames: CarFrame[], opts: { playDt?: number; live?: boolean; dash?: DashData & { steer: number }; accel?: number } = {}) {
     frames.forEach((f, i) => {
-      const c = this.cars[i];
-      if (!c) return;
-      if (this.road) f.zRoad = this.road.height(f.X, f.Y);
-      c.rig.showForces = this.showForces && i === 0;
+      const c = this.cars[i]; if (!c) return;
+      c.rig.showForces = this.forces && i === 0;
       c.rig.setFrame(f);
     });
-    if (frames[0]) this.updateCamera(frames[0]);
-  }
-
-  private updateCamera(f: CarFrame) {
-    const target = new THREE.Vector3(f.X, 0.7, -f.Y);
-    const cam = this.camera;
-    // 平滑跟随的航向（避免俯视/跟随镜头抖动）
-    let dy = f.yaw - this.chaseYaw;
-    while (dy > Math.PI) dy -= 2 * Math.PI;
-    while (dy < -Math.PI) dy += 2 * Math.PI;
-    this.chaseYaw += this.needsFit ? dy : dy * 0.08;
-    const cy = Math.cos(this.chaseYaw), sy = Math.sin(this.chaseYaw);
-    switch (this.mode) {
-      case 'chase': {
-        cam.position.set(f.X - cy * 9, 3.2, -(f.Y - sy * 9));
-        cam.lookAt(target.x + cy * 3, 0.9, target.z - sy * 3);
-        break;
-      }
-      case 'side': {
-        cam.position.set(f.X - sy * 0.0 + 0, 1.6, -(f.Y + 14));
-        cam.lookAt(target);
-        break;
-      }
-      case 'front': {
-        cam.position.set(f.X + cy * 9, 2.2, -(f.Y + sy * 9));
-        cam.lookAt(target);
-        break;
-      }
-      case 'top': {
-        cam.position.set(f.X, 45, -f.Y + 0.01);
-        cam.up.set(cy, 0, -sy);
-        cam.lookAt(f.X, 0, -f.Y);
-        break;
-      }
-      case 'driver': {
-        const c = Math.cos(f.yaw), s = Math.sin(f.yaw);
-        const ex = f.X - c * 0.3 + -s * 0.37, ey = f.Y - s * 0.3 + c * 0.37;
-        cam.position.set(ex, 1.15 + f.zs, -ey);
-        cam.lookAt(ex + c * 20, 1.0, -(ey + s * 20));
-        break;
-      }
-      case 'orbit': {
-        if (this.needsFit) {
-          cam.position.set(f.X - 7, 3.5, -(f.Y - 6));
-          this.controls.target.copy(target);
-        } else {
-          const delta = target.clone().sub(this.lastTarget);
-          cam.position.add(delta);
-          this.controls.target.add(delta);
+    const f = frames[0];
+    if (f && this.cars[0]) {
+      this.lastFrame = f;
+      if (opts.dash) this.cars[0].cockpit?.update(opts.dash.steer, opts.dash);
+      if (opts.playDt || opts.live) {
+        const wg = wheelGeometry(this.cars[0].rig.vp), c = Math.cos(f.yaw), s = Math.sin(f.yaw);
+        for (let i = 0; i < 4; i++) {
+          const x = f.X + c * wg.x[i] - s * wg.y[i], y = f.Y + s * wg.x[i] + c * wg.y[i], a = f.slip[i];
+          if (opts.live) this.skid.add(i, x, y, f.zRoad[i], f.yaw, wg.w[i], a);
+          this.smoke.emit(i, x, y, f.zRoad[i], a, opts.playDt ?? 0.016);
         }
-        break;
+        if (opts.live) this.trail.push(f.X, f.Y, (f.zRoad[2] + f.zRoad[3]) / 2, f.yaw, opts.accel ?? 0);
       }
     }
-    if (this.mode !== 'top') cam.up.set(0, 1, 0);
-    this.lastTarget.copy(target);
-    this.needsFit = false;
-    this.sun.position.set(target.x + 30, 50, target.z + 20);
-    this.sun.target.position.copy(target);
+    this.invalidate();
   }
 
-  dispose() {
-    this.running = false;
-    this.renderer.dispose();
-  }
+  dispose() { this.running = false; this.renderer.dispose(); }
 }
-
-// ---------------------------------------------------------------------------
-function disposeGroup(g: THREE.Group) {
-  for (const c of [...g.children]) {
-    g.remove(c);
-    c.traverse((o) => {
-      const m = o as THREE.Mesh;
-      if (m.geometry) m.geometry.dispose();
-      const mat = m.material as THREE.Material | THREE.Material[] | undefined;
-      if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
-      else if (mat) mat.dispose();
-    });
-  }
-}
-
-function skyTexture(pal: Palette): THREE.Texture {
-  const c = document.createElement('canvas');
-  c.width = 4; c.height = 256;
-  const g = c.getContext('2d')!;
-  const grd = g.createLinearGradient(0, 0, 0, 256);
-  grd.addColorStop(0, pal.sky[0]);
-  grd.addColorStop(0.5, pal.sky[1]);
-  grd.addColorStop(1, pal.sky[2]);
-  g.fillStyle = grd;
-  g.fillRect(0, 0, 4, 256);
-  const t = new THREE.CanvasTexture(c);
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
-}
-
-function gridTexture(pal: Palette): THREE.Texture {
-  const S = 512;
-  const c = document.createElement('canvas');
-  c.width = c.height = S;
-  const g = c.getContext('2d')!;
-  g.fillStyle = pal.ground;
-  g.fillRect(0, 0, S, S);
-  // 沥青颗粒噪声
-  const img = g.getImageData(0, 0, S, S);
-  let seed = 7;
-  for (let i = 0; i < img.data.length; i += 4) {
-    seed = (seed * 16807) % 2147483647;
-    const n = ((seed / 2147483647) - 0.5) * pal.noise;
-    img.data[i] += n; img.data[i + 1] += n; img.data[i + 2] += n;
-  }
-  g.putImageData(img, 0, 0);
-  g.strokeStyle = pal.gridMajor;
-  g.lineWidth = 3;
-  g.strokeRect(0, 0, S, S);
-  g.strokeStyle = pal.gridMinor;
-  g.lineWidth = 1.5;
-  for (let k = 1; k < 5; k++) {
-    g.beginPath(); g.moveTo((k * S) / 5, 0); g.lineTo((k * S) / 5, S); g.stroke();
-    g.beginPath(); g.moveTo(0, (k * S) / 5); g.lineTo(S, (k * S) / 5); g.stroke();
-  }
-  const t = new THREE.CanvasTexture(c);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.repeat.set(800, 800); // 每格 10 m
-  t.anisotropy = 8;
-  t.colorSpace = THREE.SRGBColorSpace;
-  return t;
-}
-
-function buildRibbon(xs: number[], ys: number[], closed: boolean, width: number, pal: Palette): THREE.Group {
-  const g = new THREE.Group();
-  const n = xs.length;
-  const strip = (off0: number, off1: number, yh: number, mat: THREE.Material) => {
-    const pos: number[] = [];
-    const idx: number[] = [];
-    for (let i = 0; i < n; i++) {
-      const a = closed ? (i - 1 + n) % n : Math.max(0, i - 1);
-      const b = closed ? (i + 1) % n : Math.min(n - 1, i + 1);
-      let tx = xs[b] - xs[a], ty = ys[b] - ys[a];
-      const l = Math.hypot(tx, ty) || 1;
-      tx /= l; ty /= l;
-      const nx = -ty, ny = tx;
-      pos.push(xs[i] + nx * off0, yh, -(ys[i] + ny * off0));
-      pos.push(xs[i] + nx * off1, yh, -(ys[i] + ny * off1));
-      if (i < n - 1) {
-        const k = 2 * i;
-        idx.push(k, k + 2, k + 1, k + 1, k + 2, k + 3);
-      }
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geo.setIndex(idx);
-    geo.computeVertexNormals();
-    const m = new THREE.Mesh(geo, mat);
-    m.receiveShadow = true;
-    return m;
-  };
-  const asphalt = new THREE.MeshStandardMaterial({ color: pal.road, roughness: 0.92, side: THREE.DoubleSide });
-  const white = new THREE.MeshStandardMaterial({ color: pal.edge, roughness: 0.5, side: THREE.DoubleSide });
-  const hw = width / 2;
-  g.add(strip(-hw, hw, 0.01, asphalt));
-  g.add(strip(hw - 0.35, hw - 0.2, 0.014, white));
-  g.add(strip(-hw + 0.2, -hw + 0.35, 0.014, white));
-  return g;
-}
-
-function buildCones(cones: { x: number; y: number }[]): THREE.Group {
-  const g = new THREE.Group();
-  const coneGeo = new THREE.ConeGeometry(0.15, 0.5, 16);
-  coneGeo.translate(0, 0.28, 0);
-  const baseGeo = new THREE.BoxGeometry(0.36, 0.04, 0.36);
-  baseGeo.translate(0, 0.02, 0);
-  const orange = new THREE.MeshStandardMaterial({ color: 0xe8590c, roughness: 0.5 });
-  const dark = new THREE.MeshStandardMaterial({ color: 0x1d1d1f, roughness: 0.8 });
-  const im = new THREE.InstancedMesh(coneGeo, orange, cones.length);
-  const ib = new THREE.InstancedMesh(baseGeo, dark, cones.length);
-  const m = new THREE.Matrix4();
-  cones.forEach((c, i) => {
-    m.makeTranslation(c.x, 0, -c.y);
-    im.setMatrixAt(i, m);
-    ib.setMatrixAt(i, m);
-  });
-  im.castShadow = true;
-  g.add(im, ib);
-  return g;
-}
-
-function buildUneven(road: Road, x0: number, x1: number, pal: Palette): THREE.Mesh {
-  const W = 7, dx = 0.1, dy = 0.25;
-  const nx = Math.min(20000, Math.ceil((x1 - x0) / dx) + 1);
-  const ny = Math.ceil(W / dy) + 1;
-  const pos = new Float32Array(nx * ny * 3);
-  const step = (x1 - x0) / (nx - 1);
-  for (let i = 0; i < nx; i++) {
-    const x = x0 + i * step;
-    for (let j = 0; j < ny; j++) {
-      const y = -W / 2 + j * dy;
-      const k = 3 * (i * ny + j);
-      pos[k] = x; pos[k + 1] = road.height(x, y) + 0.012; pos[k + 2] = -y;
-    }
-  }
-  const idx: number[] = [];
-  for (let i = 0; i < nx - 1; i++) for (let j = 0; j < ny - 1; j++) {
-    const a = i * ny + j, b = a + ny;
-    idx.push(a, a + 1, b, b, a + 1, b + 1);
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setIndex(idx);
-  geo.computeVertexNormals();
-  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: pal.uneven, roughness: 0.95, side: THREE.DoubleSide, flatShading: false }));
-  m.receiveShadow = true;
-  return m;
-}
+export { skidIntensity };

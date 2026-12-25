@@ -97,6 +97,18 @@ export class VehicleStore {
     return v;
   }
 
+  /** 把一份参数存为新的自定义车型并选中 */
+  addVehicle(p: VehicleParams, name: string): VehicleParams {
+    const v = cloneVehicle(p);
+    v.id = `custom-${Date.now().toString(36)}`;
+    v.name = name;
+    v.builtin = false;
+    this.list.push(v);
+    this.save();
+    this.select(v.id);
+    return v;
+  }
+
   remove(id: string) {
     const v = this.get(id);
     if (!v || v.builtin) return;

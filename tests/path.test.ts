@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Path } from '../src/core/path';
-import { buildSplineTrack, TRACK_CONTROL_POINTS } from '../src/core/procedures';
+import { buildSplineTrack, TRACK_CONTROL_POINTS } from '../src/core/tracks';
 
 describe('参考路径', () => {
   const p = Path.fromFunction(0, 100, () => 0, 1);

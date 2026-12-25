@@ -6,9 +6,11 @@ import { VehicleStore } from './ui/store';
 import { Workspace } from './ui/workspace';
 import { ParamEditor } from './ui/paramEditor';
 import { Realtime } from './ui/realtime';
+import { StudyView } from './ui/study';
+import { VerifyView } from './ui/verifyView';
 import { helpView } from './ui/help';
 
-type Tab = 'sim' | 'params' | 'realtime' | 'help';
+type Tab = 'sim' | 'params' | 'study' | 'realtime' | 'verify' | 'help';
 
 // 主题：只切 <html data-theme>，组件全部引用变量
 function applyTheme(t: 'light' | 'dark') {
@@ -29,13 +31,17 @@ const app = document.getElementById('app')!;
 const workspace = new Workspace(store);
 let editor: ParamEditor | null = null;
 let realtime: Realtime | null = null;
+let study: StudyView | null = null;
+let verify: VerifyView | null = null;
 let help: HTMLElement | null = null;
 
 const views = h('div', { class: 'views' }, workspace.el);
 const tabs: Record<Tab, HTMLButtonElement> = {
   sim: h('button', { onclick: () => show('sim') }, '试验仿真'),
   params: h('button', { onclick: () => show('params') }, '车辆参数'),
+  study: h('button', { onclick: () => show('study') }, '参数研究'),
   realtime: h('button', { onclick: () => show('realtime') }, '实时驾驶'),
+  verify: h('button', { onclick: () => show('verify') }, '模型验证'),
   help: h('button', { onclick: () => show('help') }, '模型说明'),
 };
 
@@ -55,7 +61,6 @@ app.append(
       h('div', { class: 'brand-text' }, h('b', null, 'VDLab'), h('span', null, '车辆动力学仿真'))),
     h('nav', { class: 'seg lg' }, Object.values(tabs)),
     h('div', { class: 'top-right' },
-      h('span', { class: 'status', title: '全部计算在本地浏览器完成' }, h('span', { class: 'dot ok' }), '本地实时计算'),
       themeBtn,
       h('a', { class: 'tb-round', href: 'https://liyucheng.me', title: '访问 liyucheng.me', target: '_blank', rel: 'noopener' }, icon('arrow-up-right', 17)),
     ),
@@ -68,11 +73,13 @@ function show(t: Tab) {
   for (const c of Array.from(views.children)) (c as HTMLElement).style.display = 'none';
   workspace.setVisible(t === 'sim');
   realtime?.setVisible(false);
+  editor?.setVisible(false);
   if (t === 'sim') workspace.el.style.display = '';
   if (t === 'params') {
     if (!editor) { editor = new ParamEditor(store); views.appendChild(editor.el); }
     else editor.render();
     editor.el.style.display = '';
+    editor.setVisible(true);
   }
   if (t === 'realtime') {
     if (!realtime) {
@@ -82,6 +89,15 @@ function show(t: Tab) {
     }
     realtime.el.style.display = '';
     realtime.setVisible(true);
+  }
+  if (t === 'study') {
+    if (!study) { study = new StudyView(store); views.appendChild(study.el); }
+    study.el.style.display = '';
+  }
+  if (t === 'verify') {
+    if (!verify) { verify = new VerifyView(); views.appendChild(verify.el); }
+    verify.el.style.display = '';
+    verify.show();
   }
   if (t === 'help') {
     if (!help) { help = helpView(); views.appendChild(help); }
@@ -97,4 +113,4 @@ try {
 } catch { /* ignore */ }
 show(initial);
 
-if (import.meta.env.DEV) (window as any).__vdlab = { workspace, store, get realtime() { return realtime; } };
+if (import.meta.env.DEV) (window as any).__vdlab = { workspace, store, show, get realtime() { return realtime; }, get editor() { return editor; } };

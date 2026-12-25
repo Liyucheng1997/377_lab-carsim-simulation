@@ -25,13 +25,23 @@ export interface PlotData {
   yLabel: string;
   equal?: boolean;
   xIsTime?: boolean;
+  logX?: boolean;
+  logY?: boolean;
+  empty?: string; // 无数据时的提示
   markers?: Marker[]; // 静态标记（如桩桶）
   refLines?: { x: ArrayLike<number>; y: ArrayLike<number>; color: string; dash?: number[] }[];
 }
 
 interface Range { x0: number; x1: number; y0: number; y1: number }
 
-const PAD = { l: 52, r: 12, t: 8, b: 30 };
+const PAD = { l: 52, r: 12, b: 30 };
+
+/** 同一组内的时间曲线共享悬停位置与横向缩放 */
+export class PlotGroup {
+  readonly plots = new Set<Plot>();
+  hover(from: Plot, x: number | null) { for (const p of this.plots) if (p !== from) p.syncHover(x); }
+  zoom(from: Plot, r: { x0: number; x1: number } | null) { for (const p of this.plots) if (p !== from) p.syncZoom(r); }
+}
 
 export class Plot {
   readonly el: HTMLDivElement;
@@ -50,18 +60,25 @@ export class Plot {
   private dirty = false;
   onSeek: ((x: number) => void) | null = null;
 
-  constructor(parent: HTMLElement) {
+  private top = 8; // 图例占用的上边距
+  private syncX: number | null = null;
+  private obs: ResizeObserver;
+
+  constructor(parent: HTMLElement, private group?: PlotGroup) {
+    group?.plots.add(this);
     this.canvas = h('canvas');
     this.tip = h('div', { class: 'plot-tip' });
     this.el = h('div', { class: 'plot' }, this.canvas, this.tip);
     parent.appendChild(this.el);
     this.ctx = this.canvas.getContext('2d')!;
-    new ResizeObserver(() => this.resize()).observe(this.el);
+    this.obs = new ResizeObserver(() => this.resize());
+    this.obs.observe(this.el);
     this.canvas.addEventListener('mousemove', (e) => this.onMove(e));
     this.canvas.addEventListener('mouseleave', () => {
       this.hoverPx = null;
       this.tip.style.display = 'none';
       this.drag = null;
+      this.group?.hover(this, null);
       this.request();
     });
     this.canvas.addEventListener('mousedown', (e) => {
@@ -69,16 +86,30 @@ export class Plot {
       const x = e.clientX - r.left, y = e.clientY - r.top;
       this.drag = { x, y, x2: x, y2: y };
     });
-    window.addEventListener('mouseup', (e) => this.onUp(e));
-    window.addEventListener('vdlab-theme', () => this.request());
+    window.addEventListener('mouseup', this.upFn);
+    window.addEventListener('vdlab-theme', this.themeFn);
     this.canvas.addEventListener('dblclick', () => {
       this.zoom = null;
+      if (this.data.xIsTime) this.group?.zoom(this, null);
       this.request();
     });
   }
+  private upFn = (e: MouseEvent) => this.onUp(e);
+  private themeFn = () => this.request();
+
+  destroy() {
+    this.group?.plots.delete(this);
+    this.obs.disconnect();
+    window.removeEventListener('mouseup', this.upFn);
+    window.removeEventListener('vdlab-theme', this.themeFn);
+  }
+
+  syncHover(x: number | null) { if (!this.data.xIsTime) return; this.syncX = x; this.request(); }
+  syncZoom(r: { x0: number; x1: number } | null) { if (!this.data.xIsTime) return; this.zoom = r ? { ...r, y0: 0, y1: 0 } : null; this.request(); }
 
   setData(d: PlotData, keepZoom = false) {
     this.data = d;
+    this.top = d.series.length > 1 ? 22 : 8;
     if (!keepZoom) this.zoom = null;
     this.request();
   }
@@ -109,21 +140,23 @@ export class Plot {
   }
 
   // ---- 坐标变换 ----
-  private px(x: number) {
-    const R = this.range;
+  private px(x0: number) {
+    const R = this.range, x = this.data.logX ? Math.log10(Math.max(x0, 1e-12)) : x0;
     return PAD.l + ((x - R.x0) / (R.x1 - R.x0)) * (this.w - PAD.l - PAD.r);
   }
-  private py(y: number) {
-    const R = this.range;
-    return this.hgt - PAD.b - ((y - R.y0) / (R.y1 - R.y0)) * (this.hgt - PAD.t - PAD.b);
+  private py(y0: number) {
+    const R = this.range, y = this.data.logY ? Math.log10(Math.max(y0, 1e-12)) : y0;
+    return this.hgt - PAD.b - ((y - R.y0) / (R.y1 - R.y0)) * (this.hgt - this.top - PAD.b);
   }
   private ix(px: number) {
     const R = this.range;
-    return R.x0 + ((px - PAD.l) / (this.w - PAD.l - PAD.r)) * (R.x1 - R.x0);
+    const v = R.x0 + ((px - PAD.l) / (this.w - PAD.l - PAD.r)) * (R.x1 - R.x0);
+    return this.data.logX ? 10 ** v : v;
   }
   private iy(py: number) {
     const R = this.range;
-    return R.y0 + ((this.hgt - PAD.b - py) / (this.hgt - PAD.t - PAD.b)) * (R.y1 - R.y0);
+    const v = R.y0 + ((this.hgt - PAD.b - py) / (this.hgt - this.top - PAD.b)) * (R.y1 - R.y0);
+    return this.data.logY ? 10 ** v : v;
   }
 
   private computeRange(): Range {
@@ -131,7 +164,7 @@ export class Plot {
     let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
     const scan = (xs: ArrayLike<number>, ys: ArrayLike<number>, n: number, xr?: Range) => {
       for (let i = 0; i < n; i++) {
-        const x = xs[i], y = ys[i];
+        const x = d.logX ? Math.log10(xs[i]) : xs[i], y = d.logY ? Math.log10(ys[i]) : ys[i];
         if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
         if (xr && (x < xr.x0 || x > xr.x1)) continue;
         if (x < x0) x0 = x; if (x > x1) x1 = x;
@@ -157,7 +190,7 @@ export class Plot {
       y0 -= py; y1 += py;
       if (!d.xIsTime && !z) { const pxx = (x1 - x0) * 0.04; x0 -= pxx; x1 += pxx; }
     }
-    const pw0 = this.w - PAD.l - PAD.r, ph0 = this.hgt - PAD.t - PAD.b;
+    const pw0 = this.w - PAD.l - PAD.r, ph0 = this.hgt - this.top - PAD.b;
     // 细长数据（如直线工况轨迹）放弃等比例，避免压成一条线
     const aspectRatio = ((x1 - x0) / (y1 - y0)) / (pw0 / ph0);
     if (d.equal && (z || (aspectRatio < 5 && aspectRatio > 0.2))) {
@@ -190,26 +223,26 @@ export class Plot {
     // 网格与刻度
     ctx.font = '10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.lineWidth = 1;
-    const xt = niceTicks(R.x0, R.x1, Math.max(3, Math.floor((W - PAD.l) / 70)));
-    const yt = niceTicks(R.y0, R.y1, Math.max(3, Math.floor((H - PAD.b) / 34)));
+    const xt = this.data.logX ? logTicks(R.x0, R.x1) : niceTicks(R.x0, R.x1, Math.max(3, Math.floor((W - PAD.l) / 70)));
+    const yt = this.data.logY ? logTicks(R.y0, R.y1) : niceTicks(R.y0, R.y1, Math.max(3, Math.floor((H - PAD.b) / 34)));
     ctx.strokeStyle = col.grid;
     ctx.fillStyle = col.axis;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (const v of xt.ticks) {
       const x = Math.round(this.px(v)) + 0.5;
-      ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, H - PAD.b); ctx.stroke();
-      ctx.fillText(fmtTick(v, xt.step), x, H - PAD.b + 4);
+      ctx.beginPath(); ctx.moveTo(x, this.top); ctx.lineTo(x, H - PAD.b); ctx.stroke();
+      ctx.fillText(xt.step ? fmtTick(v, xt.step) : fmtLog(v), x, H - PAD.b + 4);
     }
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const v of yt.ticks) {
       const y = Math.round(this.py(v)) + 0.5;
       ctx.beginPath(); ctx.moveTo(PAD.l, y); ctx.lineTo(W - PAD.r, y); ctx.stroke();
-      ctx.fillText(fmtTick(v, yt.step), PAD.l - 5, y);
+      ctx.fillText(yt.step ? fmtTick(v, yt.step) : fmtLog(v), PAD.l - 5, y);
     }
     // 零线
-    if (R.y0 < 0 && R.y1 > 0) {
+    if (R.y0 < 0 && R.y1 > 0 && !this.data.logY) {
       ctx.strokeStyle = col.axis;
       ctx.globalAlpha = 0.45;
       const y = Math.round(this.py(0)) + 0.5;
@@ -221,10 +254,14 @@ export class Plot {
     ctx.textAlign = 'right';
     ctx.textBaseline = 'bottom';
     ctx.fillText(this.data.xLabel, W - PAD.r, H - 2);
+    if (this.data.empty && !this.data.series.length) {
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '13px -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.fillText(this.data.empty, (PAD.l + W) / 2, H / 2 - 6);
+    }
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(PAD.l, PAD.t, W - PAD.l - PAD.r, H - PAD.t - PAD.b);
+    ctx.rect(PAD.l, this.top, W - PAD.l - PAD.r, H - this.top - PAD.b);
     ctx.clip();
 
     // 参考线（路径）
@@ -257,7 +294,7 @@ export class Plot {
       const x = Math.round(this.px(this.cursorX)) + 0.5;
       ctx.strokeStyle = col.cursor;
       ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, H - PAD.b); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x, this.top); ctx.lineTo(x, H - PAD.b); ctx.stroke();
     }
     for (const m of this.live) {
       const x = this.px(m.x), y = this.py(m.y);
@@ -282,13 +319,20 @@ export class Plot {
       }
     }
     // 悬停线
-    if (this.hoverPx !== null && !this.drag) {
+    const hov = this.hoverPx ?? (this.syncX !== null && this.data.xIsTime ? this.px(this.syncX) : null);
+    if (hov !== null && !this.drag) {
       ctx.strokeStyle = col.axis;
       ctx.globalAlpha = 0.6;
       ctx.setLineDash([3, 3]);
-      ctx.beginPath(); ctx.moveTo(this.hoverPx + 0.5, PAD.t); ctx.lineTo(this.hoverPx + 0.5, H - PAD.b); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(hov + 0.5, this.top); ctx.lineTo(hov + 0.5, H - PAD.b); ctx.stroke();
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
+      const xv = this.ix(hov);
+      if (this.data.xIsTime || isMonotonic(this.data.series[0])) for (const s of this.data.series) {
+        const v = sampleAt(s, xv); if (v === null) continue;
+        ctx.fillStyle = s.color; ctx.strokeStyle = col.bg; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.arc(hov + 0.5, this.py(v), 3.2, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
     }
     // 框选
     if (this.drag && Math.abs(this.drag.x2 - this.drag.x) > 3) {
@@ -296,28 +340,28 @@ export class Plot {
       ctx.fillStyle = col.cursor;
       ctx.globalAlpha = 0.15;
       if (this.data.equal) ctx.fillRect(Math.min(d.x, d.x2), Math.min(d.y, d.y2), Math.abs(d.x2 - d.x), Math.abs(d.y2 - d.y));
-      else ctx.fillRect(Math.min(d.x, d.x2), PAD.t, Math.abs(d.x2 - d.x), H - PAD.t - PAD.b);
+      else ctx.fillRect(Math.min(d.x, d.x2), this.top, Math.abs(d.x2 - d.x), H - this.top - PAD.b);
       ctx.globalAlpha = 1;
     }
     ctx.restore();
 
     // 图例
     const seen = new Set<string>();
-    let lx = PAD.l + 6;
+    let lx = PAD.l;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    for (const s of this.data.series) {
-      if (seen.has(s.label)) continue;
+    if (this.data.series.length > 1) for (const s of this.data.series) {
+      if (!s.label || seen.has(s.label)) continue;
       seen.add(s.label);
       const tw = ctx.measureText(s.label).width;
       if (lx + tw + 22 > W - PAD.r) break;
       ctx.strokeStyle = s.color;
       ctx.lineWidth = 2;
       ctx.setLineDash(s.dash ?? []);
-      ctx.beginPath(); ctx.moveTo(lx, PAD.t + 8); ctx.lineTo(lx + 14, PAD.t + 8); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(lx, this.top - 11); ctx.lineTo(lx + 14, this.top - 11); ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = col.text;
-      ctx.fillText(s.label, lx + 17, PAD.t + 8);
+      ctx.fillText(s.label, lx + 17, this.top - 11);
       lx += tw + 28;
     }
   }
@@ -326,9 +370,12 @@ export class Plot {
     const ctx = this.ctx;
     const step = Math.max(1, Math.floor(n / 5000));
     ctx.beginPath();
-    let pen = false;
+    let pen = false, prev = -Infinity;
+    const wrap = isWrapped(xs, n) ? (this.range.x1 - this.range.x0) * 0.5 : Infinity; // 里程过终点回零处断开
     for (let i = 0; i < n; i += step) {
       const x = xs[i], y = ys[i];
+      if (Math.abs(x - prev) > wrap) pen = false;
+      prev = x;
       if (!Number.isFinite(x) || !Number.isFinite(y)) { pen = false; continue; }
       const X = this.px(x), Y = this.py(y);
       if (!pen) { ctx.moveTo(X, Y); pen = true; } else ctx.lineTo(X, Y);
@@ -357,13 +404,14 @@ export class Plot {
     }
     this.hoverPx = x;
     const xv = this.ix(x);
+    if (this.data.xIsTime) this.group?.hover(this, xv);
     const lines: string[] = [];
     if (this.data.xIsTime || isMonotonic(this.data.series[0])) {
       lines.push(`<b>${this.data.xLabel.split(' ')[0]} = ${fmtVal(xv)}</b>`);
       for (const s of this.data.series.slice(0, 8)) {
         const v = sampleAt(s, xv);
         if (v === null) continue;
-        lines.push(`<span style="color:${s.color}">●</span> ${s.label}　<b>${fmtVal(v)}</b>`);
+        lines.push(`<span style="color:${s.color}">●</span> ${esc(s.label)}　<b>${fmtVal(v)}</b>`);
       }
     } else {
       lines.push(`x = ${fmtVal(xv)}，y = ${fmtVal(this.iy(y))}`);
@@ -384,12 +432,32 @@ export class Plot {
     if (dx > 6 && (!this.data.equal || dy > 6)) {
       const a = this.ix(Math.min(d.x, d.x2)), b = this.ix(Math.max(d.x, d.x2));
       const c = this.iy(Math.max(d.y, d.y2)), dd = this.iy(Math.min(d.y, d.y2));
-      this.zoom = { x0: a, x1: b, y0: c, y1: dd };
+      const lg = (v: number, on?: boolean) => (on ? Math.log10(v) : v);
+      this.zoom = { x0: lg(a, this.data.logX), x1: lg(b, this.data.logX), y0: lg(c, this.data.logY), y1: lg(dd, this.data.logY) };
+      if (this.data.xIsTime) this.group?.zoom(this, { x0: a, x1: b });
     } else if (e.target === this.canvas && this.onSeek && this.data.xIsTime) {
       this.onSeek(this.ix(d.x));
     }
     this.request();
   }
+}
+
+const esc = (t: string) => t.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]!);
+
+function logTicks(a: number, b: number): { ticks: number[]; step: number } {
+  const ticks: number[] = [];
+  const fine = b - a < 2.2;
+  for (let e = Math.floor(a); e <= Math.ceil(b); e++) for (const m of fine ? [1, 2, 5] : [1]) { const v = Math.log10(m) + e; if (v >= a && v <= b) ticks.push(m * 10 ** e); }
+  return { ticks, step: 0 };
+}
+function fmtLog(v: number): string { return v >= 1e4 || v < 1e-3 ? v.toExponential(0) : String(+v.toPrecision(3)); }
+
+/** 基本单调、只在一两处跳变的序列（闭合赛道里程） */
+function isWrapped(xs: ArrayLike<number>, n: number): boolean {
+  let back = 0, big = 0;
+  const st = Math.max(1, Math.floor(n / 800));
+  for (let i = st; i < n; i += st) if (xs[i] < xs[i - st] - 1e-6) { back++; if (xs[i - st] - xs[i] > 100) big++; }
+  return big > 0 && back <= big + 2;
 }
 
 function isMonotonic(s?: Series): boolean {
@@ -436,5 +504,6 @@ function fmtVal(v: number): string {
   if (a >= 1000) return v.toFixed(0);
   if (a >= 100) return v.toFixed(1);
   if (a >= 1) return v.toFixed(2);
-  return v.toFixed(3);
+  if (a >= 0.01 || a === 0) return v.toFixed(3);
+  return v.toExponential(2);
 }

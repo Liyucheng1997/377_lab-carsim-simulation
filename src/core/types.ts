@@ -4,12 +4,14 @@ import type { RoadDef } from './road';
 import type { Path } from './path';
 import type { Vehicle, DriverInput } from './vehicle';
 import type { DriverContext } from './channels';
+import type { CurveSet } from './signal';
 
 export interface Cone { x: number; y: number }
 
 export interface PlotSpec {
   title: string;
   x?: string; // 默认时间 't'
+  extra?: string; // 使用 SimResult.extras 中的派生曲线（频响、功率谱等）
   y: string[];
   showCones?: boolean;
   showPath?: boolean;
@@ -27,7 +29,7 @@ export interface KPI {
 
 export interface SceneDesc {
   road: RoadDef;
-  path?: { x: number[]; y: number[]; closed: boolean };
+  path?: { x: number[]; y: number[]; z?: number[]; bank?: number[]; closed: boolean };
   ribbonWidth?: number; // 沿参考路径绘制的路面宽度
   cones?: Cone[];
   startLine?: number;
@@ -59,6 +61,7 @@ export interface ProcedureSetup {
   driver: DriverFn;
   stop?: (veh: Vehicle, t: number, ctx: DriverContext) => boolean;
   kpis: (r: SimResult) => KPI[];
+  extras?: (r: SimResult) => Record<string, CurveSet>;
   plots: PlotSpec[];
 }
 
@@ -86,6 +89,7 @@ export interface SimResult {
   dtOut: number;
   kpis: KPI[];
   plots: PlotSpec[];
+  extras?: Record<string, CurveSet>;
   scene: SceneDesc;
   wallMs: number;
   createdAt: number;

@@ -1,5 +1,5 @@
 // 参考路径（折线），支持投影与按里程取点
-export interface PathPoint { x: number; y: number }
+export interface PathPoint { x: number; y: number; z?: number; bank?: number /* rad，左侧高为正 */ }
 
 export class Path {
   readonly xs: Float64Array;
@@ -7,12 +7,15 @@ export class Path {
   readonly s: Float64Array;
   readonly closed: boolean;
   readonly length: number;
+  /** 高程与超高（仅三维路径） */
+  readonly zs: Float64Array | null;
+  readonly banks: Float64Array | null;
 
   constructor(points: PathPoint[], closed = false) {
     const pts = points.slice();
     if (closed && pts.length > 1) {
       const a = pts[0], b = pts[pts.length - 1];
-      if (Math.hypot(a.x - b.x, a.y - b.y) > 1e-6) pts.push({ x: a.x, y: a.y });
+      if (Math.hypot(a.x - b.x, a.y - b.y) > 1e-6) pts.push({ ...a });
     }
     const n = pts.length;
     this.xs = new Float64Array(n);
@@ -23,6 +26,9 @@ export class Path {
       this.ys[i] = pts[i].y;
       if (i > 0) this.s[i] = this.s[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
     }
+    const is3d = pts.some((p) => p.z || p.bank);
+    this.zs = is3d ? Float64Array.from(pts, (p) => p.z ?? 0) : null;
+    this.banks = is3d ? Float64Array.from(pts, (p) => p.bank ?? 0) : null;
     this.closed = closed;
     this.length = this.s[n - 1];
   }
@@ -68,20 +74,39 @@ export class Path {
     return { x: this.xs[i] + dx * t, y: this.ys[i] + dy * t, heading };
   }
 
+  private segHeading(i: number): number {
+    return Math.atan2(this.ys[i + 1] - this.ys[i], this.xs[i + 1] - this.xs[i]);
+  }
+
+  /** 里程处的航向（段中点之间线性插值，保证连续）；hint 为附近的段索引，用于快速定位 */
+  headingAt(sIn: number, hint = 0): number {
+    const n = this.s.length, last = n - 2;
+    const s = this.wrapS(sIn);
+    if (!this.closed && s >= this.length) return this.segHeading(last);
+    let i = Math.max(0, Math.min(last, hint));
+    let guard = 0;
+    while (i < last && this.s[i + 1] < s && guard++ < 400) i++;
+    while (i > 0 && this.s[i] > s) i--;
+    if (this.s[i] > s || this.s[i + 1] < s) return this.pointAt(sIn).heading;
+    const h0 = this.segHeading(i);
+    const f = (s - this.s[i]) / (this.s[i + 1] - this.s[i] || 1) - 0.5;
+    let k = f < 0 ? i - 1 : i + 1;
+    if (k < 0) k = this.closed ? last : 0;
+    if (k > last) k = this.closed ? 0 : last;
+    let dh = this.segHeading(k) - h0;
+    if (dh > Math.PI) dh -= 2 * Math.PI; else if (dh < -Math.PI) dh += 2 * Math.PI;
+    return h0 + dh * Math.abs(f);
+  }
+
   /**
-   * 将点投影到路径，返回里程、横向偏差（左正）及线段索引
-   * hint 为上次的线段索引，只在其附近搜索以保证单调与效率
+   * 将点投影到路径，返回里程、横向偏差（左正）、线段索引与该处航向。
+   * hint 为上次的线段索引：在其附近窗口内搜索，既快又避免跳到路径的其他部分
    */
-  project(x: number, y: number, hint = -1): { s: number; e: number; idx: number } {
-    const n = this.s.length;
-    let i0 = 0, i1 = n - 1;
-    if (hint >= 0) {
-      i0 = Math.max(0, hint - 30);
-      i1 = Math.min(n - 1, hint + 200);
-    }
+  project(x: number, y: number, hint = -1): { s: number; e: number; idx: number; heading: number } {
+    const n = this.s.length, last = n - 2;
     let best = Infinity, bestS = 0, bestE = 0, bestI = 0;
     const scan = (a: number, b: number) => {
-      for (let i = a; i < b; i++) {
+      for (let i = a; i <= b; i++) {
         const dx = this.xs[i + 1] - this.xs[i];
         const dy = this.ys[i + 1] - this.ys[i];
         const l2 = dx * dx + dy * dy;
@@ -94,14 +119,17 @@ export class Path {
           best = d2;
           bestI = i;
           bestS = this.s[i] + Math.sqrt(l2) * t;
-          const cross = dx * (y - this.ys[i]) - dy * (x - this.xs[i]);
-          bestE = Math.sign(cross) * Math.sqrt(d2);
+          bestE = Math.sign(dx * (y - this.ys[i]) - dy * (x - this.xs[i])) * Math.sqrt(d2);
         }
       }
     };
-    scan(i0, i1);
-    if (this.closed && hint >= 0 && hint + 200 >= n - 1) scan(0, Math.min(200, n - 1));
-    return { s: bestS, e: bestE, idx: bestI };
+    if (hint < 0) scan(0, last);
+    else {
+      scan(Math.max(0, hint - 12), Math.min(last, hint + 25));
+      if (this.closed && hint + 25 > last) scan(0, hint + 25 - last);
+      if (this.closed && hint - 12 < 0) scan(last + hint - 12, last);
+    }
+    return { s: bestS, e: bestE, idx: bestI, heading: this.headingAt(bestS, bestI) };
   }
 
   /** 各点曲率（三点外接圆，模板半宽 w 个点；用于圈速工况速度规划） */

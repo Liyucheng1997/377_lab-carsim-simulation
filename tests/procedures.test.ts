@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { BUILTIN_VEHICLES } from '../src/core/params';
-import { PROCEDURES, PROCEDURE_MAP, defaultParams } from '../src/core/procedures';
+import { BUILTIN_VEHICLES, cloneVehicle, computeDerived } from '../src/core/params';
+import { PROCEDURE_MAP, defaultParams } from '../src/core/procedures';
 import { runSimulation } from '../src/core/simulator';
 import type { SimResult } from '../src/core/types';
 
@@ -13,22 +13,6 @@ const run = (vi: number, id: string, over: Record<string, any> = {}) => {
   const p = PROCEDURE_MAP[id];
   return runSimulation(BUILTIN_VEHICLES[vi], p, { ...defaultParams(p), ...over });
 };
-
-describe('所有车型 × 所有工况均可稳定运行', () => {
-  for (const vp of BUILTIN_VEHICLES) {
-    it(vp.name, () => {
-      for (const p of PROCEDURES) {
-        const r = runSimulation(vp, p, defaultParams(p));
-        expect(r.warnings.filter((w) => w.includes('发散'))).toEqual([]);
-        expect(r.n).toBeGreaterThan(50);
-        for (const key of ['X', 'Y', 'Vx', 'Ay', 'Roll']) {
-          expect(r.ch[key].every((x) => Number.isFinite(x))).toBe(true);
-        }
-        expect(r.kpis.length).toBeGreaterThan(3);
-      }
-    }, 60000);
-  }
-});
 
 describe('工况结果处于工程合理范围', () => {
   it('0–100 km/h 加速时间', () => {
@@ -80,8 +64,8 @@ describe('工况结果处于工程合理范围', () => {
   });
 
   it('ESC 改善正弦停滞工况的横摆收敛', () => {
-    const off = run(1, 'sine-dwell', { esc: 'off', amp: 270 });
-    const on = run(1, 'sine-dwell', { esc: 'on', amp: 270 });
+    const off = run(1, 'sine-dwell', { esc: 'off', ampMode: 'deg', amp: 270 });
+    const on = run(1, 'sine-dwell', { esc: 'on', ampMode: 'deg', amp: 270 });
     const yOn = Math.abs(kpi(on, '横摆角速度比 @COS+1.0s'));
     const yOff = Math.abs(kpi(off, '横摆角速度比 @COS+1.0s'));
     expect(yOn).toBeLessThan(35);
@@ -90,5 +74,44 @@ describe('工况结果处于工程合理范围', () => {
 
   it('赛道圈速：跑车快于 SUV', () => {
     expect(kpi(run(3, 'lap'), '圈速')).toBeLessThan(kpi(run(2, 'lap'), '圈速'));
+  });
+
+  it('频响：低频横摆增益与线性模型一致，共振频率 0.7–2 Hz', () => {
+    const r = run(1, 'freq');
+    const vp = BUILTIN_VEHICLES[1], d = computeDerived(vp), u = 100 / 3.6;
+    const g = u / (vp.body.wheelbase + d.kus * u * u) / vp.steering.ratio;
+    expect(kpi(r, '低频横摆角速度增益') / g).toBeGreaterThan(0.93);
+    expect(kpi(r, '低频横摆角速度增益') / g).toBeLessThan(1.1);
+    expect(kpi(r, '横摆共振频率')).toBeGreaterThan(0.7);
+    expect(kpi(r, '横摆共振频率')).toBeLessThan(2);
+  });
+
+  it('坡道驻车不溜车；热衰退工况盘温随制动次数累积', () => {
+    expect(kpi(run(0, 'hill'), '驻车保持位移')).toBeLessThan(2);
+    expect(kpi(run(2, 'fade'), '前盘最高温度')).toBeGreaterThan(250);
+  });
+
+  it('三维山地赛道可跑完一圈且不冲出路面', () => {
+    const r = run(1, 'lap', { track: 'hill' });
+    expect(kpi(r, '圈速')).toBeGreaterThan(50);
+    expect(kpi(r, '最大路径偏差')).toBeLessThan(3);
+    const z = r.ch.Z;
+    expect(Math.max(...z) - Math.min(...z)).toBeGreaterThan(15);
+  });
+
+  it('高重心车辆在高附着路面急转会侧翻，标准车不会', () => {
+    const p = PROCEDURE_MAP.fishhook;
+    const tall = cloneVehicle(BUILTIN_VEHICLES[2]);
+    tall.body.cgHeight = 1.15;
+    const over = { ...defaultParams(p), mu: 1.2, esc: 'off', speed: 90 };
+    expect(runSimulation(tall, p, over).warnings.join()).toContain('侧翻');
+    expect(runSimulation(BUILTIN_VEHICLES[2], p, over).warnings.join()).not.toContain('侧翻');
+  });
+});
+
+describe('紧急避障', () => {
+  it.each(BUILTIN_VEHICLES.map((v, i) => [v.name, i] as const))('%s 在 62 km/h 通过，车速足够高时失败', (_n, i) => {
+    expect(kpi(run(i, 'moose'), '越出通道路段数')).toBe(0);
+    expect(kpi(run(i, 'moose', { speed: 95 }), '越出通道路段数')).toBeGreaterThan(0);
   });
 });

@@ -1,8 +1,9 @@
 // 从仿真结果 / 实时车辆状态提取动画帧
 import type { SimResult } from '../core/types';
 import type { Vehicle } from '../core/vehicle';
-import { DEG } from '../core/math';
+import { DEG, RAD } from '../core/math';
 import type { CarFrame } from './carModel';
+import { skidIntensity } from './world/effects';
 
 const W = ['L1', 'R1', 'L2', 'R2'];
 
@@ -35,23 +36,24 @@ export function frameAt(r: SimResult, t: number): CarFrame {
     const a = r.ch[key];
     return a[i] + (a[i + 1] - a[i]) * f;
   };
+  const w = (p: string, k = 1) => W.map((s) => g(`${p}_${s}`) * k);
+  const kap = w('Kappa'), alp = w('Alpha'), fz = w('Fz'), v = g('Vx');
   return {
-    X: g('X'), Y: g('Y'), yaw: g('Yaw') * DEG,
-    zs: g('Zs') / 1000, roll: g('Roll') * DEG, pitch: g('Pitch') * DEG,
-    zu: W.map((w) => g('Zu_' + w) / 1000),
-    steer: [g('Steer_L1') * DEG, g('Steer_R1') * DEG, 0, 0],
-    spin: W.map((w) => g('Spin_' + w)),
-    fx: W.map((w) => g('Fx_' + w)),
-    fy: W.map((w) => g('Fy_' + w)),
-    fz: W.map((w) => g('Fz_' + w)),
+    X: g('X'), Y: g('Y'), Z: g('Z'), yaw: g('Yaw') * DEG, roll: g('Roll') * DEG, pitch: g('Pitch') * DEG,
+    comp: w('Comp', 0.001), steer: w('Steer', DEG), camber: w('CamB', DEG), spin: w('Spin'),
+    fx: w('Fx'), fy: w('Fy'), fz, util: w('Util'),
+    slip: W.map((_, k) => (Math.abs(v) > 2 ? skidIntensity(kap[k], alp[k], fz[k]) : 0)),
+    zRoad: w('Zroad', 0.001), brake: g('BrakePedal') / 100, discT: w('Tdisc'),
   };
 }
 
 export function frameFromVehicle(v: Vehicle): CarFrame {
+  const sp = Math.abs(v.u) > 1 || Math.abs(v.omega[2] * v.rEff[2]) > 3;
   return {
-    X: v.X, Y: v.Y, yaw: v.psi,
-    zs: v.zs, roll: v.phi, pitch: v.theta,
-    zu: Array.from(v.zu), steer: Array.from(v.delta), spin: Array.from(v.spin),
-    fx: Array.from(v.fx), fy: Array.from(v.fy), fz: Array.from(v.fz),
+    X: v.X, Y: v.Y, Z: v.pos[2], yaw: v.psi, roll: v.phi, pitch: v.theta,
+    comp: Array.from(v.comp), steer: Array.from(v.delta), camber: Array.from(v.camber), spin: Array.from(v.spin),
+    fx: Array.from(v.fx), fy: Array.from(v.fy), fz: Array.from(v.fz), util: Array.from(v.util),
+    slip: Array.from(v.slip, (k, i) => (sp ? skidIntensity(k, v.slipAngle[i] * RAD, v.fz[i]) : 0)),
+    zRoad: Array.from(v.zRoad), brake: v.brake, discT: Array.from(v.discTemp),
   };
 }
